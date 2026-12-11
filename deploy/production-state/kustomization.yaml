@@ -8,3 +8,4 @@ resources:
   - redis.yaml
   - redis-sentinel.yaml
   - watcher-postgres.yaml
+  - watcher-postgres-backup.yaml

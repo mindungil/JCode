@@ -15,6 +15,8 @@ directory. Never commit their values.
 - `jcode-router-secret`: Router JWT keys and `REDIS_PASSWORD`
 - `jcode-redis-secret`: `REDIS_PASSWORD`
 - `watcher-harbor-registry-secret`: Harbor pull credentials
+- `cnpg-s3`: `ACCESS_KEY_ID`, `ACCESS_SECRET_KEY` and `REGION` for the `cnpg`
+  bucket on the backup VM (10.0.0.130)
 
 `jcode-redis-secret/REDIS_PASSWORD` and the Backend/Router Redis password must
 contain the same value.
@@ -58,9 +60,12 @@ contain the same value.
 
 The NFS server addresses in `configmaps.yaml` document the captured live state.
 The refresh command is mandatory after a volume or share-manager recreation.
-CloudNativePG must be installed before applying `watcher-postgres.yaml`. On a
-fresh cluster, restore the Watcher database from backup instead of treating the
-empty `initdb` database as recovered data.
+CloudNativePG (1.30 or later), cert-manager and the Barman Cloud plugin
+(`barman-cloud.cloudnative-pg.io`) must be installed before applying
+`watcher-postgres.yaml` and `watcher-postgres-backup.yaml`. The plugin archives
+WAL continuously and takes a base backup daily at 04:00 KST into `s3://cnpg/`,
+keeping 2 days. On a fresh cluster, restore the Watcher database from that
+backup instead of treating the empty `initdb` database as recovered data.
 
 After restoration, verify both PostgreSQL instances are ready, all three
 Sentinels report the same primary, and each Sentinel reports one replica and two

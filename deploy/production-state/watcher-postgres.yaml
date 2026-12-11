@@ -29,3 +29,9 @@ spec:
   storage:
     size: 20Gi
     storageClass: longhorn-r2-retain
+  plugins:
+    - name: barman-cloud.cloudnative-pg.io
+      enabled: true
+      isWALArchiver: true
+      parameters:
+        barmanObjectName: seaweedfs
