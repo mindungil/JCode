@@ -51,7 +51,7 @@
       "type": "stat",
       "id": 2,
       "title": "MariaDB",
-      "description": "exporter 접속 여부",
+      "description": "exporter 접속 여부. 선택 기간 중 한 번이라도 끊겼으면 0",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -68,7 +68,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "min(mysql_up) or vector(0)",
+          "expr": "min_over_time((min(mysql_up) or vector(0))[$__range:])",
           "legendFormat": "",
           "refId": "A",
           "instant": true,
@@ -116,8 +116,8 @@
     {
       "type": "stat",
       "id": 3,
-      "title": "연결 수",
-      "description": "현재 연결된 클라이언트",
+      "title": "연결 수 (최대)",
+      "description": "선택 기간 중 연결된 클라이언트가 가장 많았을 때",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -134,7 +134,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(mysql_global_status_threads_connected)",
+          "expr": "max_over_time(sum(mysql_global_status_threads_connected)[$__range:])",
           "legendFormat": "",
           "refId": "A",
           "instant": true,
@@ -178,8 +178,8 @@
     {
       "type": "stat",
       "id": 4,
-      "title": "연결 사용률",
-      "description": "max_connections 대비",
+      "title": "연결 사용률 (최대)",
+      "description": "max_connections 대비, 선택 기간 중 최고",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -196,7 +196,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(mysql_global_status_threads_connected) / sum(mysql_global_variables_max_connections)",
+          "expr": "max_over_time((sum(mysql_global_status_threads_connected) / sum(mysql_global_variables_max_connections))[$__range:])",
           "legendFormat": "",
           "refId": "A",
           "instant": true,
@@ -248,8 +248,8 @@
     {
       "type": "stat",
       "id": 5,
-      "title": "초당 쿼리",
-      "description": "클라이언트가 보낸 문장 수",
+      "title": "초당 쿼리 (평균)",
+      "description": "클라이언트가 보낸 문장 수, 선택 기간 평균",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -266,7 +266,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(rate(mysql_global_status_questions[5m]))",
+          "expr": "sum(increase(mysql_global_status_questions[$__range])) / $__range_s",
           "legendFormat": "",
           "refId": "A",
           "instant": true,
@@ -310,8 +310,8 @@
     {
       "type": "stat",
       "id": 6,
-      "title": "느린 쿼리 (1시간)",
-      "description": "long_query_time 초과",
+      "title": "느린 쿼리 (합계)",
+      "description": "long_query_time 초과, 선택 기간 합계",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -328,7 +328,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(increase(mysql_global_status_slow_queries[1h])) or vector(0)",
+          "expr": "round(sum(increase(mysql_global_status_slow_queries[$__range]))) or vector(0)",
           "legendFormat": "",
           "refId": "A",
           "instant": true,
@@ -380,8 +380,8 @@
     {
       "type": "stat",
       "id": 7,
-      "title": "가동 시간",
-      "description": "마지막 재시작 후",
+      "title": "가동 시간 (끝 시점)",
+      "description": "선택 기간 끝 시점에서 마지막 재시작 후 지난 시간",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -443,7 +443,7 @@
       "type": "timeseries",
       "id": 8,
       "title": "연결 수",
-      "description": "Threads_connected / Threads_running",
+      "description": "Threads_connected / Threads_running. 각 점은 그 구간의 최대값.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -460,7 +460,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(mysql_global_status_threads_connected)",
+          "expr": "max_over_time(sum(mysql_global_status_threads_connected)[$__rate_interval:])",
           "legendFormat": "연결",
           "refId": "A"
         },
@@ -469,7 +469,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(mysql_global_status_threads_running)",
+          "expr": "max_over_time(sum(mysql_global_status_threads_running)[$__rate_interval:])",
           "legendFormat": "실행 중",
           "refId": "B"
         }
@@ -513,7 +513,7 @@
       "type": "timeseries",
       "id": 9,
       "title": "초당 쿼리·느린 쿼리",
-      "description": "",
+      "description": "쿼리/초와 느린 쿼리/초. 각 점은 그 구간 평균.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -530,7 +530,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(rate(mysql_global_status_questions[5m]))",
+          "expr": "sum(rate(mysql_global_status_questions[$__rate_interval]))",
           "legendFormat": "쿼리/초",
           "refId": "A"
         },
@@ -539,7 +539,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(rate(mysql_global_status_slow_queries[5m]))",
+          "expr": "sum(rate(mysql_global_status_slow_queries[$__rate_interval]))",
           "legendFormat": "느린 쿼리/초",
           "refId": "B"
         }
@@ -583,7 +583,7 @@
       "type": "timeseries",
       "id": 10,
       "title": "InnoDB 버퍼 적중률",
-      "description": "디스크까지 안 가고 메모리에서 읽은 비율",
+      "description": "디스크까지 안 가고 메모리에서 읽은 비율. 각 점은 그 구간 기준.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -600,7 +600,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "1 - sum(rate(mysql_global_status_innodb_buffer_pool_reads[5m])) / clamp_min(sum(rate(mysql_global_status_innodb_buffer_pool_read_requests[5m])), 1)",
+          "expr": "1 - sum(rate(mysql_global_status_innodb_buffer_pool_reads[$__rate_interval])) / clamp_min(sum(rate(mysql_global_status_innodb_buffer_pool_read_requests[$__rate_interval])), 1)",
           "legendFormat": "적중률",
           "refId": "A"
         }
@@ -658,7 +658,7 @@
       "type": "timeseries",
       "id": 12,
       "title": "풀별 활성·대기",
-      "description": "HikariPool-1·2 = MariaDB master·replica 풀 (backend 4대 합)",
+      "description": "HikariPool-1·2 = MariaDB master·replica 풀 (backend 4대 합). 각 점은 그 구간의 최대값.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -675,7 +675,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum by (pool) (hikaricp_connections_active{job=\"jcode-backend\"})",
+          "expr": "max_over_time(sum by (pool) (hikaricp_connections_active{job=\"jcode-backend\"})[$__rate_interval:])",
           "legendFormat": "{{pool}} 사용 중",
           "refId": "A"
         },
@@ -684,7 +684,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum by (pool) (hikaricp_connections_pending{job=\"jcode-backend\"})",
+          "expr": "max_over_time(sum by (pool) (hikaricp_connections_pending{job=\"jcode-backend\"})[$__rate_interval:])",
           "legendFormat": "{{pool}} 대기",
           "refId": "B"
         }
@@ -728,7 +728,7 @@
       "type": "timeseries",
       "id": 13,
       "title": "풀 여유",
-      "description": "",
+      "description": "유휴는 그 구간의 최소값, 최대는 설정값",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -745,7 +745,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum by (pool) (hikaricp_connections_idle{job=\"jcode-backend\"})",
+          "expr": "min_over_time(sum by (pool) (hikaricp_connections_idle{job=\"jcode-backend\"})[$__rate_interval:])",
           "legendFormat": "{{pool}} 유휴",
           "refId": "A"
         },
@@ -798,7 +798,7 @@
       "type": "timeseries",
       "id": 14,
       "title": "연결 얻는 시간 (최대)",
-      "description": "풀에서 연결을 받기까지 걸린 최대 시간",
+      "description": "풀에서 연결을 받기까지 걸린 최대 시간. 각 점은 그 구간의 최대값.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -815,7 +815,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "max by (pool) (hikaricp_connections_acquire_seconds_max{job=\"jcode-backend\"})",
+          "expr": "max by (pool) (max_over_time(hikaricp_connections_acquire_seconds_max{job=\"jcode-backend\"}[$__rate_interval]))",
           "legendFormat": "{{pool}}",
           "refId": "A"
         }
@@ -872,7 +872,7 @@
       "type": "stat",
       "id": 16,
       "title": "Postgres",
-      "description": "CNPG exporter",
+      "description": "CNPG exporter. 선택 기간 중 한 번이라도 끊겼으면 0",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -889,7 +889,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "min(cnpg_collector_up) or vector(0)",
+          "expr": "min_over_time((min(cnpg_collector_up) or vector(0))[$__range:])",
           "legendFormat": "",
           "refId": "A",
           "instant": true,
@@ -937,8 +937,8 @@
     {
       "type": "stat",
       "id": 17,
-      "title": "활성 연결",
-      "description": "",
+      "title": "활성 연결 (최대)",
+      "description": "선택 기간 중 가장 많았을 때",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -955,7 +955,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(cnpg_backends_total{state=\"active\"}) or vector(0)",
+          "expr": "max_over_time((sum(cnpg_backends_total{state=\"active\"}) or vector(0))[$__range:])",
           "legendFormat": "",
           "refId": "A",
           "instant": true,
@@ -999,8 +999,8 @@
     {
       "type": "stat",
       "id": 18,
-      "title": "복제 지연",
-      "description": "replica 기준",
+      "title": "복제 지연 (최대)",
+      "description": "replica 기준, 선택 기간 중 최대",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -1017,7 +1017,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "max(cnpg_pg_replication_lag)",
+          "expr": "max(max_over_time(cnpg_pg_replication_lag[$__range]))",
           "legendFormat": "",
           "refId": "A",
           "instant": true,
@@ -1069,8 +1069,8 @@
     {
       "type": "stat",
       "id": 19,
-      "title": "watcher DB 크기",
-      "description": "",
+      "title": "watcher DB 크기 (끝 시점)",
+      "description": "선택 기간 끝 시점 기준",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -1132,7 +1132,7 @@
       "type": "timeseries",
       "id": 20,
       "title": "상태별 연결",
-      "description": "",
+      "description": "상태별 연결 수. 각 점은 그 구간의 최대값.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -1149,7 +1149,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum by (state) (cnpg_backends_total)",
+          "expr": "max_over_time(sum by (state) (cnpg_backends_total)[$__rate_interval:])",
           "legendFormat": "{{state}}",
           "refId": "A"
         }
@@ -1193,7 +1193,7 @@
       "type": "timeseries",
       "id": 21,
       "title": "복제 지연",
-      "description": "",
+      "description": " 각 점은 그 구간의 최대값.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -1210,7 +1210,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "max by (pod) (cnpg_pg_replication_lag)",
+          "expr": "max by (pod) (max_over_time(cnpg_pg_replication_lag[$__rate_interval]))",
           "legendFormat": "{{pod}}",
           "refId": "A"
         }

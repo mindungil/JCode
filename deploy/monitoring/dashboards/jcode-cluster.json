@@ -37,8 +37,8 @@
     {
       "type": "stat",
       "id": 1,
-      "title": "Ready 노드",
-      "description": "7대가 정상",
+      "title": "Ready 노드 (최소)",
+      "description": "선택 기간 중 가장 적었을 때. 7대가 정상",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -55,7 +55,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(kube_node_status_condition{condition=\"Ready\",status=\"true\"})",
+          "expr": "min_over_time(sum(kube_node_status_condition{condition=\"Ready\",status=\"true\"})[$__range:])",
           "legendFormat": "",
           "refId": "A",
           "instant": true,
@@ -103,8 +103,8 @@
     {
       "type": "stat",
       "id": 2,
-      "title": "비정상 파드",
-      "description": "Pending·Failed·Unknown",
+      "title": "비정상 파드 (최대)",
+      "description": "선택 기간 중 가장 많았을 때. Pending·Failed·Unknown",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -121,7 +121,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(kube_pod_status_phase{phase=~\"Pending|Failed|Unknown\"}) or vector(0)",
+          "expr": "max_over_time((sum(kube_pod_status_phase{phase=~\"Pending|Failed|Unknown\"}) or vector(0))[$__range:])",
           "legendFormat": "",
           "refId": "A",
           "instant": true,
@@ -173,8 +173,8 @@
     {
       "type": "stat",
       "id": 3,
-      "title": "최근 1시간 재시작",
-      "description": "전체 컨테이너",
+      "title": "재시작 (합계)",
+      "description": "선택 기간 동안 전체 컨테이너 재시작 횟수",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -191,7 +191,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(increase(kube_pod_container_status_restarts_total[1h])) or vector(0)",
+          "expr": "round(sum(increase(kube_pod_container_status_restarts_total[$__range]))) or vector(0)",
           "legendFormat": "",
           "refId": "A",
           "instant": true,
@@ -243,8 +243,8 @@
     {
       "type": "stat",
       "id": 4,
-      "title": "CPU 사용률 최대 노드",
-      "description": "",
+      "title": "노드 CPU 사용률 (최고)",
+      "description": "선택 기간 중 가장 바빴던 노드·시점의 5분 평균 CPU 사용률",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -261,7 +261,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "max(1 - avg by (instance) (rate(node_cpu_seconds_total{mode=\"idle\"}[5m])))",
+          "expr": "max_over_time(max(1 - avg by (instance) (rate(node_cpu_seconds_total{mode=\"idle\"}[5m])))[$__range:])",
           "legendFormat": "",
           "refId": "A",
           "instant": true,
@@ -313,8 +313,8 @@
     {
       "type": "stat",
       "id": 5,
-      "title": "메모리 사용률 최대 노드",
-      "description": "",
+      "title": "노드 메모리 사용률 (최고)",
+      "description": "선택 기간 중 가장 높았던 노드·시점의 메모리 사용률",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -331,7 +331,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "max(1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)",
+          "expr": "max_over_time(max(1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)[$__range:])",
           "legendFormat": "",
           "refId": "A",
           "instant": true,
@@ -383,8 +383,8 @@
     {
       "type": "stat",
       "id": 6,
-      "title": "수집 대상 down",
-      "description": "Prometheus 대상",
+      "title": "수집 대상 down (최대)",
+      "description": "선택 기간 중 가장 많았을 때. Prometheus 대상",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -401,7 +401,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "count(up == 0) or vector(0)",
+          "expr": "max_over_time((count(up == 0) or vector(0))[$__range:])",
           "legendFormat": "",
           "refId": "A",
           "instant": true,
@@ -450,7 +450,7 @@
       "type": "timeseries",
       "id": 7,
       "title": "노드 CPU 사용률",
-      "description": "",
+      "description": " 각 점은 그 구간 평균.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -467,7 +467,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "(1 - avg by (instance) (rate(node_cpu_seconds_total{mode=\"idle\"}[5m]))) * on (instance) group_left (nodename) max by (instance, nodename) (node_uname_info)",
+          "expr": "(1 - avg by (instance) (rate(node_cpu_seconds_total{mode=\"idle\"}[$__rate_interval]))) * on (instance) group_left (nodename) max by (instance, nodename) (node_uname_info)",
           "legendFormat": "{{nodename}}",
           "refId": "A"
         }
@@ -512,7 +512,7 @@
       "type": "timeseries",
       "id": 8,
       "title": "노드 메모리 사용률",
-      "description": "",
+      "description": "노드별 메모리 사용률. 각 점은 그 구간의 최대값.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -529,7 +529,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "(1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes) * on (instance) group_left (nodename) max by (instance, nodename) (node_uname_info)",
+          "expr": "(1 - min_over_time(node_memory_MemAvailable_bytes[$__rate_interval]) / node_memory_MemTotal_bytes) * on (instance) group_left (nodename) max by (instance, nodename) (node_uname_info)",
           "legendFormat": "{{nodename}}",
           "refId": "A"
         }
@@ -574,7 +574,7 @@
       "type": "timeseries",
       "id": 9,
       "title": "노드 네트워크 수신",
-      "description": "물리 NIC 기준",
+      "description": "물리 NIC 기준. 각 점은 그 구간 평균.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -591,7 +591,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum by (instance) (rate(node_network_receive_bytes_total{device!~\"lo|cali.*|tunl.*|vxlan.*|kube.*|docker.*\"}[5m])) * on (instance) group_left (nodename) max by (instance, nodename) (node_uname_info)",
+          "expr": "sum by (instance) (rate(node_network_receive_bytes_total{device!~\"lo|cali.*|tunl.*|vxlan.*|kube.*|docker.*\"}[$__rate_interval])) * on (instance) group_left (nodename) max by (instance, nodename) (node_uname_info)",
           "legendFormat": "{{nodename}}",
           "refId": "A"
         }
@@ -635,7 +635,7 @@
       "type": "timeseries",
       "id": 10,
       "title": "apiserver 응답시간 p99",
-      "description": "WATCH·CONNECT 제외",
+      "description": "WATCH·CONNECT 제외. 각 점은 그 구간 기준.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -652,7 +652,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "histogram_quantile(0.99, sum by (le, verb) (rate(apiserver_request_duration_seconds_bucket{verb!~\"WATCH|CONNECT\"}[5m])))",
+          "expr": "histogram_quantile(0.99, sum by (le, verb) (rate(apiserver_request_duration_seconds_bucket{verb!~\"WATCH|CONNECT\"}[$__rate_interval])))",
           "legendFormat": "{{verb}}",
           "refId": "A"
         }
@@ -695,8 +695,8 @@
     {
       "type": "table",
       "id": 11,
-      "title": "최근 1시간 재시작 많은 파드",
-      "description": "재시작이 있었던 파드만",
+      "title": "재시작 많은 파드 (기간 합계)",
+      "description": "선택 기간 동안 재시작이 있었던 파드만",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -713,7 +713,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "topk(15, sum by (namespace, pod) (increase(kube_pod_container_status_restarts_total[1h])) > 0)",
+          "expr": "topk(15, round(sum by (namespace, pod) (increase(kube_pod_container_status_restarts_total[$__range]))) > 0)",
           "legendFormat": "",
           "refId": "A",
           "instant": true,

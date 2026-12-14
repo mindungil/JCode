@@ -27,7 +27,7 @@
       "type": "stat",
       "id": 1,
       "title": "서비스 상태",
-      "description": "backend·router·watcher-backend 중 하나라도 수집이 안 되면 '장애'",
+      "description": "backend·router·watcher-backend 중 하나라도 선택 기간 중 수집이 안 된 적이 있으면 '장애'",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -44,7 +44,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "min(up{job=~\"jcode-backend|jcode-router-svc|watcher-backend-service\"})",
+          "expr": "min_over_time(min(up{job=~\"jcode-backend|jcode-router-svc|watcher-backend-service\"})[$__range:])",
           "legendFormat": "",
           "refId": "A",
           "instant": true,
@@ -104,8 +104,8 @@
     {
       "type": "stat",
       "id": 2,
-      "title": "요청/초",
-      "description": "ingress 전체 요청 (HAProxy 헬스체크 제외), 5분 평균",
+      "title": "요청/초 (평균)",
+      "description": "ingress 전체 요청 (HAProxy 헬스체크 제외), 선택 기간 평균",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -122,7 +122,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(rate(nginx_ingress_controller_requests{ingress!=\"monitoring-ingress\"}[5m]))",
+          "expr": "sum(increase(nginx_ingress_controller_requests{ingress!=\"monitoring-ingress\"}[$__range])) / $__range_s",
           "legendFormat": "",
           "refId": "A",
           "instant": true,
@@ -167,8 +167,8 @@
     {
       "type": "stat",
       "id": 3,
-      "title": "5xx 비율",
-      "description": "전체 요청 중 서버 오류(5xx) 비율, 5분 평균. 1% 넘으면 주의, 5% 넘으면 이상",
+      "title": "5xx 비율 (기간 전체)",
+      "description": "선택 기간 전체 요청 중 서버 오류(5xx) 비율. 1% 넘으면 주의, 5% 넘으면 이상",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -185,7 +185,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "(sum(rate(nginx_ingress_controller_requests{ingress!=\"monitoring-ingress\",status=~\"5..\"}[5m])) or vector(0)) / clamp_min(sum(rate(nginx_ingress_controller_requests{ingress!=\"monitoring-ingress\"}[5m])), 0.000001)",
+          "expr": "(sum(rate(nginx_ingress_controller_requests{ingress!=\"monitoring-ingress\",status=~\"5..\"}[$__range])) or vector(0)) / clamp_min(sum(rate(nginx_ingress_controller_requests{ingress!=\"monitoring-ingress\"}[$__range])), 0.000001)",
           "legendFormat": "",
           "refId": "A",
           "instant": true,
@@ -238,8 +238,8 @@
     {
       "type": "stat",
       "id": 4,
-      "title": "응답시간 p95",
-      "description": "요청 95%가 이 시간 안에 끝남 (IDE 웹소켓 제외). 1초 주의, 3초 이상",
+      "title": "응답시간 p95 (기간 전체)",
+      "description": "선택 기간 요청 95%가 이 시간 안에 끝남 (IDE 웹소켓 제외). 1초 주의, 3초 이상",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -256,7 +256,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "histogram_quantile(0.95, sum by (le) (rate(nginx_ingress_controller_request_duration_seconds_bucket{ingress!~\"monitoring-ingress|jcode-router-ingress\"}[5m])))",
+          "expr": "histogram_quantile(0.95, sum by (le) (increase(nginx_ingress_controller_request_duration_seconds_bucket{ingress!~\"monitoring-ingress|jcode-router-ingress\"}[$__range])))",
           "legendFormat": "",
           "refId": "A",
           "instant": true,
@@ -309,8 +309,8 @@
     {
       "type": "stat",
       "id": 5,
-      "title": "접속 중인 학생",
-      "description": "IDE 웹소켓이 열려 있는 사용자 수 (router 파드별 합계라 한 사람이 두 router에 붙으면 2로 셀 수 있음, 교수 조회 제외)",
+      "title": "접속 학생 (최대 동시)",
+      "description": "IDE 웹소켓이 열려 있는 사용자 수, 선택 기간 중 가장 많았을 때 (router 파드별 합계라 한 사람이 두 router에 붙으면 2로 셀 수 있음, 교수 조회 제외)",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -327,7 +327,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(jcode_router_websocket_users{kind!=\"inspector\"}) or vector(0)",
+          "expr": "max_over_time((sum(jcode_router_websocket_users{kind!=\"inspector\"}) or vector(0))[$__range:])",
           "legendFormat": "",
           "refId": "A",
           "instant": true,
@@ -371,8 +371,8 @@
     {
       "type": "stat",
       "id": 6,
-      "title": "실행 중인 IDE",
-      "description": "운영 강의 네임스페이스(jcode-*)에서 Running인 파드 수. 떠 있기만 하고 안 쓰는 IDE도 포함",
+      "title": "실행 중인 IDE (최대)",
+      "description": "운영 강의 네임스페이스(jcode-*)에서 Running인 파드 수, 선택 기간 중 가장 많았을 때. 떠 있기만 하고 안 쓰는 IDE도 포함",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -389,7 +389,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "count(kube_pod_status_phase{namespace=~\"jcode-.*\",namespace!~\"jcode-dev-.*\",phase=\"Running\"} == 1)",
+          "expr": "max_over_time(count(kube_pod_status_phase{namespace=~\"jcode-.*\",namespace!~\"jcode-dev-.*\",phase=\"Running\"} == 1)[$__range:])",
           "legendFormat": "",
           "refId": "A",
           "instant": true,
@@ -433,8 +433,8 @@
     {
       "type": "stat",
       "id": 7,
-      "title": "볼륨 이상",
-      "description": "Longhorn 볼륨 중 degraded(2)·faulted(3) 수. 2026-10 기준 옛 redis 볼륨 pvc-a09ddfe4 1개는 알고 두는 것",
+      "title": "볼륨 이상 (최대)",
+      "description": "Longhorn 볼륨 중 degraded(2)·faulted(3) 수, 선택 기간 중 가장 많았을 때",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -451,7 +451,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "count(longhorn_volume_robustness > 1) or vector(0)",
+          "expr": "max_over_time((count(longhorn_volume_robustness > 1) or vector(0))[$__range:])",
           "legendFormat": "",
           "refId": "A",
           "instant": true,
@@ -500,7 +500,7 @@
       "type": "timeseries",
       "id": 8,
       "title": "도메인별 요청/초",
-      "description": "ingress host별 요청 수 (헬스체크 제외)",
+      "description": "ingress host별 요청 수 (헬스체크 제외). 각 점은 그 구간 평균.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -517,7 +517,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum by (host) (rate(nginx_ingress_controller_requests{ingress!=\"monitoring-ingress\"}[5m]))",
+          "expr": "sum by (host) (rate(nginx_ingress_controller_requests{ingress!=\"monitoring-ingress\"}[$__rate_interval]))",
           "legendFormat": "{{host}}",
           "refId": "A"
         }
@@ -561,7 +561,7 @@
       "type": "timeseries",
       "id": 9,
       "title": "응답코드별 요청/초",
-      "description": "2xx 정상, 3xx 이동, 4xx 요청 오류, 5xx 서버 오류",
+      "description": "2xx 정상, 3xx 이동, 4xx 요청 오류, 5xx 서버 오류. 각 점은 그 구간 평균.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -578,7 +578,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum by (code) (label_replace(rate(nginx_ingress_controller_requests{ingress!=\"monitoring-ingress\"}[5m]), \"code\", \"${1}xx\", \"status\", \"([0-9]).*\"))",
+          "expr": "sum by (code) (label_replace(rate(nginx_ingress_controller_requests{ingress!=\"monitoring-ingress\"}[$__rate_interval]), \"code\", \"${1}xx\", \"status\", \"([0-9]).*\"))",
           "legendFormat": "{{code}}",
           "refId": "A"
         }
@@ -683,7 +683,7 @@
       "type": "timeseries",
       "id": 10,
       "title": "backend API 응답시간 p95 · 5xx",
-      "description": "jcode-backend /api 요청. p95 응답시간(왼쪽 축)과 5xx 발생 수(오른쪽 축). histogram은 2026-10-25부터",
+      "description": "jcode-backend /api 요청. p95 응답시간(왼쪽 축)과 5xx 발생 수(오른쪽 축). histogram은 2026-10-25부터. 각 점은 그 구간 기준.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -700,7 +700,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "histogram_quantile(0.95, sum by (le) (rate(http_server_requests_seconds_bucket{job=\"jcode-backend\",uri=~\"/api/.*\"}[5m])))",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(http_server_requests_seconds_bucket{job=\"jcode-backend\",uri=~\"/api/.*\"}[$__rate_interval])))",
           "legendFormat": "p95 응답시간",
           "refId": "A"
         },
@@ -709,7 +709,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(rate(http_server_requests_seconds_count{job=\"jcode-backend\",uri=~\"/api/.*\",status=~\"5..\"}[5m])) or vector(0)",
+          "expr": "sum(rate(http_server_requests_seconds_count{job=\"jcode-backend\",uri=~\"/api/.*\",status=~\"5..\"}[$__rate_interval])) or vector(0)",
           "legendFormat": "5xx/초",
           "refId": "B"
         }
@@ -777,7 +777,7 @@
       "type": "timeseries",
       "id": 11,
       "title": "강의별 실행 중 IDE",
-      "description": "강의별 Running IDE 파드 수. 이름은 네임스페이스 annotation jcode.io/display-name",
+      "description": "강의별 Running IDE 파드 수. 이름은 네임스페이스 annotation jcode.io/display-name. 각 점은 그 구간의 최대값.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -794,7 +794,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "count by (namespace) (kube_pod_status_phase{namespace=~\"jcode-.*\",namespace!~\"jcode-dev-.*\",phase=\"Running\"} == 1) * on (namespace) group_left (annotation_jcode_io_display_name) max by (namespace, annotation_jcode_io_display_name) (kube_namespace_annotations)",
+          "expr": "max_over_time(count by (namespace) (kube_pod_status_phase{namespace=~\"jcode-.*\",namespace!~\"jcode-dev-.*\",phase=\"Running\"} == 1)[$__rate_interval:]) * on (namespace) group_left (annotation_jcode_io_display_name) max by (namespace, annotation_jcode_io_display_name) (kube_namespace_annotations)",
           "legendFormat": "{{annotation_jcode_io_display_name}}",
           "refId": "A"
         }
@@ -837,8 +837,8 @@
     {
       "type": "table",
       "id": 12,
-      "title": "최근 1시간 오류 많은 API (401 제외)",
-      "description": "jcode-backend에서 4xx(401 제외)·5xx가 난 URI 상위 10개",
+      "title": "오류 많은 API (기간 합계, 401 제외)",
+      "description": "선택 기간 동안 jcode-backend에서 4xx(401 제외)·5xx가 난 URI 상위 10개",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -855,7 +855,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "topk(10, sum by (method, uri, status) (increase(http_server_requests_seconds_count{job=\"jcode-backend\",status=~\"4..|5..\",status!=\"401\"}[1h])) > 0)",
+          "expr": "topk(10, round(sum by (method, uri, status) (increase(http_server_requests_seconds_count{job=\"jcode-backend\",status=~\"4..|5..\",status!=\"401\"}[$__range]))) > 0)",
           "legendFormat": "",
           "refId": "A",
           "instant": true,
