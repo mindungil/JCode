@@ -17,6 +17,8 @@ directory. Never commit their values.
 - `watcher-harbor-registry-secret`: Harbor pull credentials
 - `cnpg-s3`: `ACCESS_KEY_ID`, `ACCESS_SECRET_KEY` and `REGION` for the `cnpg`
   bucket on the backup VM (10.0.0.130)
+- `mariadb-backup-s3`: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `ENDPOINT`,
+  `REGION` and `BUCKET` for the `mariadb` bucket on the backup VM
 
 `jcode-redis-secret/REDIS_PASSWORD` and the Backend/Router Redis password must
 contain the same value.
@@ -67,6 +69,13 @@ CloudNativePG (1.30 or later), cert-manager and the Barman Cloud plugin
 WAL continuously and takes a base backup daily at 04:00 KST into `s3://cnpg/`,
 keeping 2 days. On a fresh cluster, restore the Watcher database from that
 backup instead of treating the empty `initdb` database as recovered data.
+
+The JCode main database (MariaDB at 10.0.0.234, schema `jcode`) lives outside
+the cluster. `mariadb-backup.yaml` dumps it hourly with `mariadb-dump
+--single-transaction` into `s3://mariadb/hourly/` (kept 7 days; the 03:20 dump
+is also kept 35 days under `daily/`). The dump does not include MariaDB users
+and grants. To restore, create the application user, then load the newest dump:
+`zcat jcode-<time>.sql.gz | mariadb -u root -p`.
 
 After restoration, verify both PostgreSQL instances are ready, all three
 Sentinels report the same primary, and each Sentinel reports one replica and two

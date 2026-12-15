@@ -9,3 +9,4 @@ resources:
   - redis-sentinel.yaml
   - watcher-postgres.yaml
   - watcher-postgres-backup.yaml
+  - mariadb-backup.yaml
