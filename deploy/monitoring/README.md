@@ -43,6 +43,21 @@ DaemonSet은 이 디렉터리에서 관리하지 않으므로 바꿀 때 따로 
 - `deploy/production-state/configmaps.yaml`의 `jcode-backend-config`: backend `http.server.requests` histogram(5ms~10s) → p95
 - router: `jcode_router_websocket_connections`, `jcode_router_websocket_users` (브랜치 `feat/router-socket-metrics`)
 
+## 로그 (Loki, Alloy)
+
+helm으로 설치하며 값 파일은 `logging/`에 있습니다. 이 디렉터리의 kustomization에는 들어 있지 않습니다.
+
+```bash
+helm repo add grafana https://grafana.github.io/helm-charts
+helm install loki grafana/loki --version 7.7.0 -n logging --create-namespace -f deploy/monitoring/logging/loki-values.yaml
+helm install alloy grafana/alloy --version 1.17.0 -n logging -f deploy/monitoring/logging/alloy-values.yaml
+```
+
+- Loki: 단일 바이너리, 파일시스템 저장(PVC 20Gi, `longhorn-r2-retain`), 14일 보관, worker1을 피해 배치합니다.
+- Alloy: 모든 노드의 DaemonSet입니다. `jcode-*`(학생 작업공간)를 뺀 모든 파드 로그와 노드 journal(kubelet, containerd, iscsid, 커널)을 모읍니다. containerd `TaskExit` 줄과 HAProxy 헬스체크 줄은 버립니다.
+- Grafana 데이터소스 `Loki`(uid `loki`)는 `grafana/provisioning/datasources.yaml`에 있습니다.
+- jcode-router 앱 로그는 파드 안 파일(`/var/log/node.out.log`)로만 남아 수집되지 않습니다.
+
 ## 아직 없는 것
 
 - Keycloak 로그인: `key.jedutools.io` realm `JEduTools`의 `grafana` 클라이언트가 비활성 상태라 지금은 관리자 계정만 씁니다

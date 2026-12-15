@@ -10,3 +10,12 @@ datasources:
     editable: false
     jsonData:
       timeInterval: 30s
+  - name: Loki
+    uid: loki
+    type: loki
+    access: proxy
+    url: http://loki.logging.svc:3100
+    editable: false
+    jsonData:
+      maxLines: 1000
+      timeout: 120

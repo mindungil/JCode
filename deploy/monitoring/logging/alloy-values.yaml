@@ -1,0 +1,144 @@
+# Grafana Alloy v1.22.1 (chart grafana/alloy 1.17.0, image pinned to v1.22.1), DaemonSet. 2026-12-15 (user-approved).
+# Collects: container logs of all namespaces EXCEPT student workspaces (jcode-*), and node journal
+# for kubelet / containerd / iscsid units + kernel messages. Ships to Loki in ns logging.
+crds:
+  create: false
+image:
+  tag: v1.22.1
+alloy:
+  enableReporting: false          # no usage stats to grafana.com
+  storagePath: /var/lib/alloy/data # hostPath, keeps read positions across restarts
+  mounts:
+    varlog: true                  # /var/log (pods + journal), read-only
+    extra:
+      - {name: machine-id, mountPath: /etc/machine-id, readOnly: true}
+      - {name: alloy-data, mountPath: /var/lib/alloy/data}
+  extraEnv:
+    - name: NODE_NAME
+      valueFrom: {fieldRef: {fieldPath: spec.nodeName}}
+  securityContext:
+    runAsUser: 0
+    runAsGroup: 0
+  resources:
+    requests: {cpu: 50m, memory: 128Mi}
+    limits: {memory: 512Mi}
+  configMap:
+    content: |
+      logging {
+        level  = "warn"
+        format = "logfmt"
+      }
+
+      // ---- container logs: this node only; student workspaces (jcode-*) are never collected ----
+      discovery.kubernetes "pods" {
+        role = "pod"
+        selectors {
+          role  = "pod"
+          field = "spec.nodeName=" + sys.env("NODE_NAME")
+        }
+      }
+
+      discovery.relabel "pods" {
+        targets = discovery.kubernetes.pods.targets
+        rule {
+          source_labels = ["__meta_kubernetes_namespace"]
+          regex         = "jcode-.*"
+          action        = "drop"
+        }
+        rule {
+          source_labels = ["__meta_kubernetes_namespace"]
+          target_label  = "namespace"
+        }
+        rule {
+          source_labels = ["__meta_kubernetes_pod_name"]
+          target_label  = "pod"
+        }
+        rule {
+          source_labels = ["__meta_kubernetes_pod_container_name"]
+          target_label  = "container"
+        }
+        rule {
+          source_labels = ["__meta_kubernetes_pod_node_name"]
+          target_label  = "node"
+        }
+        rule {
+          source_labels = ["__meta_kubernetes_pod_uid", "__meta_kubernetes_pod_container_name"]
+          separator     = "/"
+          target_label  = "__path__"
+          replacement   = "/var/log/pods/*$1/*.log"
+        }
+      }
+
+      local.file_match "pods" {
+        path_targets = discovery.relabel.pods.output
+      }
+
+      loki.source.file "pods" {
+        targets    = local.file_match.pods.targets
+        forward_to = [loki.process.pods.receiver]
+      }
+
+      loki.process "pods" {
+        stage.cri {}
+        stage.label_drop {
+          values = ["filename"]
+        }
+        // HAProxy health check to the default ingress (~345k lines/day of "OPTIONS / HTTP/1.0" 308)
+        stage.drop {
+          expression          = `"OPTIONS / HTTP/1\.0" 308 .*\[monitoring-prometheus-operated-9090\]`
+          drop_counter_reason = "haproxy_healthcheck"
+        }
+        forward_to = [loki.write.default.receiver]
+      }
+
+      // ---- node journal: kubelet, containerd, iscsid + kernel ----
+      loki.relabel "journal" {
+        forward_to = []
+        rule {
+          source_labels = ["__journal__systemd_unit", "__journal__transport"]
+          separator     = ";"
+          regex         = "(kubelet|containerd|iscsid)\\.service;.*|.*;kernel"
+          action        = "keep"
+        }
+        rule {
+          source_labels = ["__journal__systemd_unit"]
+          target_label  = "unit"
+        }
+        rule {
+          source_labels = ["__journal__transport"]
+          regex         = "kernel"
+          target_label  = "unit"
+          replacement   = "kernel"
+        }
+      }
+
+      loki.source.journal "node" {
+        path          = "/var/log/journal"
+        max_age       = "12h"
+        relabel_rules = loki.relabel.journal.rules
+        labels        = {node = sys.env("NODE_NAME")}
+        forward_to    = [loki.process.journal.receiver]
+      }
+
+      loki.process "journal" {
+        // containerd logs one line per exec-probe exit (~200 MB/day cluster-wide); pure noise
+        stage.drop {
+          expression          = `TaskExit event in podsandbox handler`
+          drop_counter_reason = "containerd_probe_taskexit"
+        }
+        forward_to = [loki.write.default.receiver]
+      }
+
+      loki.write "default" {
+        endpoint {
+          url = "http://loki.logging.svc.cluster.local:3100/loki/api/v1/push"
+        }
+      }
+controller:
+  type: daemonset
+  tolerations:
+    - operator: Exists            # all nodes incl. control-plane
+  volumes:
+    extra:
+      - {name: machine-id, hostPath: {path: /etc/machine-id, type: File}}
+      - {name: alloy-data, hostPath: {path: /var/lib/alloy, type: DirectoryOrCreate}}
