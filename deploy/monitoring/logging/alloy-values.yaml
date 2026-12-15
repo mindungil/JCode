@@ -5,6 +5,8 @@
 #   filter (drop spans whose url.path/http.target is /actuator|/health|/healthz|/livez|/readyz|/metrics) -> batch -> Tempo (ns tracing).
 # rev5 (2026-12-15): the span filter also drops Lettuce INFO spans (Spring's Redis health check under the dropped /actuator spans).
 # rev6 (2026-12-15): the span filter also drops watcher-backend root CLIENT spans (DB check inside the source-excluded /ready).
+# rev7 (2026-12-15 22:20): + OTLP metrics -> keep only http.server/client.request.duration (minus probe routes) -> Prometheus
+#   native OTLP receiver. The histograms carry trace exemplars (metrics -> traces in Grafana).
 alloy:
   configMap:
     content: |
@@ -128,7 +130,8 @@ alloy:
           endpoint = "0.0.0.0:4318"
         }
         output {
-          traces = [otelcol.processor.filter.drop_probes.input]
+          traces  = [otelcol.processor.filter.drop_probes.input]
+          metrics = [otelcol.processor.filter.http_metrics.input]
         }
       }
 
@@ -152,6 +155,34 @@ alloy:
       otelcol.processor.batch "default" {
         output {
           traces = [otelcol.exporter.otlp.tempo.input]
+        }
+      }
+
+      // ---- metrics: HTTP duration histograms with trace exemplars -> Prometheus OTLP receiver ----
+      otelcol.processor.filter "http_metrics" {
+        error_mode = "ignore"
+        metrics {
+          metric = [
+            `name != "http.server.request.duration" and name != "http.client.request.duration"`,
+          ]
+          datapoint = [
+            `IsMatch(attributes["http.route"], "^/(actuator|health|healthz|livez|readyz|metrics)(/.*)?$")`,
+          ]
+        }
+        output {
+          metrics = [otelcol.processor.batch.metrics.input]
+        }
+      }
+
+      otelcol.processor.batch "metrics" {
+        output {
+          metrics = [otelcol.exporter.otlphttp.prometheus.input]
+        }
+      }
+
+      otelcol.exporter.otlphttp "prometheus" {
+        client {
+          endpoint = "http://prometheus-operated.monitoring.svc.cluster.local:9090/api/v1/otlp"
         }
       }
 

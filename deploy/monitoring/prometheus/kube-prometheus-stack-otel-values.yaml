@@ -1,0 +1,9 @@
+# 2026-12-15: metrics -> traces. Exemplar storage + native OTLP receiver (apps push OTel metrics via Alloy).
+prometheus:
+  prometheusSpec:
+    enableFeatures:
+      - exemplar-storage
+    exemplars:
+      maxSize: 100000
+    additionalArgs:
+      - name: web.enable-otlp-receiver
