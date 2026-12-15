@@ -5,7 +5,7 @@ kube-prometheus-stack(helm release `prometheus`, namespace `monitoring`)은 이 
 
 - `prometheus/`: 추가 수집 대상. Longhorn ServiceMonitor, `watcher-postgres` PodMonitor, ingress-nginx 메트릭 Service·ServiceMonitor, MariaDB exporter
 - `grafana/`: Grafana Deployment·PVC·Service·Ingress와 provisioning(데이터소스, 대시보드 목록)
-- `dashboards/`: 대시보드 JSON. Grafana가 `JCode` 폴더로 읽습니다. `jcode-overview`(홈), `jcode-ide`(학생 IDE), `jcode-storage`(저장소), `jcode-db`(DB), `jcode-cluster`(클러스터)
+- `dashboards/`: 대시보드 JSON. Grafana가 `JCode` 폴더로 읽습니다. `jcode-overview`(홈)는 평소 이것 하나만 보도록 만든 총괄 화면입니다: 맨 위 24칸 상태판(서비스·인프라·데이터·백업·경보), 경보·백업, 서비스 요청, 요청 추적(메트릭·트레이스·로그), 학생 IDE, 클러스터, 저장소, DB. `jcode-ide`(학생 IDE), `jcode-storage`(저장소), `jcode-db`(DB), `jcode-cluster`(클러스터)는 더 자세히 볼 때 씁니다.
 
 Grafana 주소는 `https://jcode.jedutools.io/grafana/`입니다. ingress는 `/grafana` 경로만 추가하고 기존 JCode 경로는 건드리지 않습니다.
 데이터소스는 클러스터 안 주소 `http://prometheus-operated.monitoring.svc:9090`을 쓰므로 Prometheus 외부 ingress의 basic auth와 무관합니다.
@@ -82,7 +82,7 @@ helm upgrade prometheus prometheus-community/kube-prometheus-stack --version 70.
 
 - 로그 → 트레이스: 로그 줄마다 `[trace_id,span_id]`를 찍습니다(요청 밖에서는 빈 값 또는 0). jcode-backend는 `LOGGING_PATTERN_CORRELATION`, watcher-backend는 uvicorn 로그 설정(ConfigMap `watcher-backend-log-config`)으로 찍습니다. Loki 데이터소스의 derived field `TraceID`가 이 값을 Tempo 링크로 바꿉니다.
 - 트레이스 → 로그: Tempo 데이터소스는 같은 파드의 Loki 로그를 trace ID로 걸러 보여 줍니다.
-- 대시보드: `JCode 개요` 아래의 "요청 추적" 줄에 응답시간(exemplar 점을 누르면 트레이스), 느린 요청·오류 트레이스 목록, 오류 로그가 있습니다.
+- 대시보드: `JCode 개요`의 "요청 추적" 구역에 응답시간(exemplar 점을 누르면 트레이스), 느린 요청·오류 트레이스 목록, 오류 로그가 있습니다. 상단의 "작업 실패"는 backend 로그(Loki)에서 센 값입니다.
 
 ## 아직 없는 것
 
