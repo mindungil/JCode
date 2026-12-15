@@ -907,6 +907,216 @@
           }
         ]
       }
+    },
+    {
+      "type": "row",
+      "id": 13,
+      "title": "요청 추적 (메트릭 → 트레이스 → 로그)",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 28
+      },
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "id": 14,
+      "title": "API 응답시간 p95 (점을 누르면 그 요청의 트레이스)",
+      "description": "OpenTelemetry로 잰 서버 응답시간 p95 (헬스체크 제외). 2026-12-15 22시부터 수집. 그래프 위의 점(exemplar)은 그 시각에 실제로 처리된 요청 하나이며, 누르면 Tempo에서 그 요청의 전체 경로를 봅니다.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 29
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "A",
+          "exemplar": true,
+          "legendFormat": "{{job}}",
+          "expr": "histogram_quantile(0.95, sum by (le, job) (rate(http_server_request_duration_seconds_bucket[$__rate_interval])))"
+        }
+      ],
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "timeseries",
+      "id": 15,
+      "title": "backend가 호출한 서비스 응답시간 p95 (점을 누르면 트레이스)",
+      "description": "jcode-backend가 generator·watcher-backend 등을 호출했을 때 걸린 시간 p95 (호출 대상별). generator 자체 지표는 worker별로 갈라져 부정확해서 호출하는 쪽에서 잽니다. 2026-12-15 22시부터 수집.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 29
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "A",
+          "exemplar": true,
+          "legendFormat": "{{server_address}}",
+          "expr": "histogram_quantile(0.95, sum by (le, server_address) (rate(http_client_request_duration_seconds_bucket{job=\"jcode/jcode-backend\"}[$__rate_interval])))"
+        }
+      ],
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "table",
+      "id": 16,
+      "title": "느린 요청·오류 트레이스 (1초 이상 또는 오류)",
+      "description": "선택 기간 중 1초 넘게 걸렸거나 오류로 끝난 요청 최근 20개 (Tempo, 7일 보관). Trace ID를 누르면 단계별 소요 시간과 같은 요청의 로그를 봅니다.",
+      "datasource": {
+        "type": "tempo",
+        "uid": "tempo"
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 0,
+        "y": 37
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "tempo",
+            "uid": "tempo"
+          },
+          "refId": "A",
+          "queryType": "traceql",
+          "limit": 20,
+          "tableType": "traces",
+          "query": "{ kind = server && (duration > 1s || status = error) }"
+        }
+      ],
+      "options": {
+        "showHeader": true
+      },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      }
+    },
+    {
+      "type": "logs",
+      "id": 17,
+      "title": "오류 로그 (줄을 펼쳐 TraceID를 누르면 트레이스)",
+      "description": "jcode-backend·watcher-backend·generator의 ERROR·Exception·Traceback 줄 (Loki). trace_id가 찍힌 줄은 펼치면 Tempo로 가는 링크가 있습니다.",
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 37
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "refId": "A",
+          "queryType": "range",
+          "expr": "{namespace=\"watcher\", container=~\"jcode-backend|watcher-backend|jcode-generator\"} |~ \"ERROR|Exception|Traceback\""
+        }
+      ],
+      "options": {
+        "showTime": true,
+        "wrapLogMessage": true,
+        "sortOrder": "Descending",
+        "enableLogDetails": true,
+        "dedupStrategy": "none",
+        "prettifyLogMessage": false,
+        "showLabels": false,
+        "showCommonLabels": false
+      }
     }
   ]
 }

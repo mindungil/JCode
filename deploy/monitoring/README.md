@@ -69,8 +69,20 @@ helm upgrade alloy grafana/alloy --version 1.17.0 -n logging -f deploy/monitorin
 
 - Tempo: 단일 바이너리, 파일시스템 저장(PVC 10Gi, `longhorn-r2-retain`), 7일 보관, worker1을 피해 배치합니다.
 - Alloy는 `/actuator`, `/health`, `/metrics` 같은 점검 요청의 span과 그에 딸린 Redis·DB 점검 span을 버립니다.
-- 계측 대상: jcode-backend(Java 에이전트, `JCode-Backend` 저장소 `k8s/jcode-backend.yaml`)와 watcher-backend(Python 자동 계측, `JCode-Watcher` 저장소 `deploy/base/backend.yaml`). 둘 다 트레이스만 보내고 메트릭·로그는 Prometheus·Loki가 맡습니다. jcode-router와 jcode-generator는 아직 계측하지 않았습니다.
-- Grafana 데이터소스 `Tempo`(uid `tempo`)는 트레이스에서 같은 파드의 Loki 로그로 이동할 수 있습니다.
+- 계측 대상: jcode-backend(Java 에이전트, `JCode-Backend` 저장소 `k8s/jcode-backend.yaml`)와 watcher-backend(Python 자동 계측, `JCode-Watcher` 저장소 `deploy/base/backend.yaml`). jcode-router와 jcode-generator는 아직 계측하지 않았습니다.
+
+### 메트릭·로그와 트레이스 연결
+
+- 메트릭 → 트레이스: 두 앱은 OTLP로 HTTP 응답시간 histogram(`http.server.request.duration`, `http.client.request.duration`)도 보냅니다. Alloy가 이 두 지표만 남기고(점검 경로 제외) Prometheus의 OTLP 수신 경로(`/api/v1/otlp`)로 넘깁니다. 각 bucket에는 그 시각 요청의 `trace_id`가 exemplar로 붙습니다. Prometheus에서는 `http_server_request_duration_seconds`, `http_client_request_duration_seconds`이고 `job`은 `jcode/jcode-backend`, `jcode/watcher-backend`입니다. JVM 등 나머지 지표는 기존 스크레이프(Micrometer, prometheus_client) 그대로입니다.
+- Prometheus는 kube-prometheus-stack helm 값에 `exemplar-storage`와 OTLP 수신을 켰습니다. 기존 값은 그대로 두고 이 파일만 더합니다:
+
+```bash
+helm upgrade prometheus prometheus-community/kube-prometheus-stack --version 70.0.0 -n monitoring --reuse-values -f deploy/monitoring/prometheus/kube-prometheus-stack-otel-values.yaml
+```
+
+- 로그 → 트레이스: 로그 줄마다 `[trace_id,span_id]`를 찍습니다(요청 밖에서는 빈 값 또는 0). jcode-backend는 `LOGGING_PATTERN_CORRELATION`, watcher-backend는 uvicorn 로그 설정(ConfigMap `watcher-backend-log-config`)으로 찍습니다. Loki 데이터소스의 derived field `TraceID`가 이 값을 Tempo 링크로 바꿉니다.
+- 트레이스 → 로그: Tempo 데이터소스는 같은 파드의 Loki 로그를 trace ID로 걸러 보여 줍니다.
+- 대시보드: `JCode 개요` 아래의 "요청 추적" 줄에 응답시간(exemplar 점을 누르면 트레이스), 느린 요청·오류 트레이스 목록, 오류 로그가 있습니다.
 
 ## 아직 없는 것
 
