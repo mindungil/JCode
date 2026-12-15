@@ -19,3 +19,25 @@ datasources:
     jsonData:
       maxLines: 1000
       timeout: 120
+  - name: Tempo
+    uid: tempo
+    type: tempo
+    access: proxy
+    url: http://tempo.tracing.svc:3200
+    editable: false
+    jsonData:
+      tracesToLogsV2:
+        datasourceUid: loki
+        spanStartTimeShift: -5m
+        spanEndTimeShift: 5m
+        filterByTraceID: false
+        filterBySpanID: false
+        tags:
+          - key: k8s.namespace.name
+            value: namespace
+          - key: k8s.pod.name
+            value: pod
+      lokiSearch:
+        datasourceUid: loki
+      nodeGraph:
+        enabled: false

@@ -58,6 +58,20 @@ helm install alloy grafana/alloy --version 1.17.0 -n logging -f deploy/monitorin
 - Grafana 데이터소스 `Loki`(uid `loki`)는 `grafana/provisioning/datasources.yaml`에 있습니다.
 - jcode-router 앱 로그는 파드 안 파일(`/var/log/node.out.log`)로만 남아 수집되지 않습니다.
 
+## 트레이스 (Tempo, OpenTelemetry)
+
+Tempo는 helm으로 설치하며 값 파일은 `tracing/`에 있습니다. 앱은 OTLP로 Alloy(`alloy.logging.svc:4317/4318`)에 보내고 Alloy가 Tempo로 넘깁니다.
+
+```bash
+helm install tempo oci://ghcr.io/grafana-community/helm-charts/tempo --version 3.2.2 -n tracing --create-namespace -f deploy/monitoring/tracing/tempo-values.yaml
+helm upgrade alloy grafana/alloy --version 1.17.0 -n logging -f deploy/monitoring/logging/alloy-values.yaml
+```
+
+- Tempo: 단일 바이너리, 파일시스템 저장(PVC 10Gi, `longhorn-r2-retain`), 7일 보관, worker1을 피해 배치합니다.
+- Alloy는 `/actuator`, `/health`, `/metrics` 같은 점검 요청의 span과 그에 딸린 Redis·DB 점검 span을 버립니다.
+- 계측 대상: jcode-backend(Java 에이전트, `JCode-Backend` 저장소 `k8s/jcode-backend.yaml`)와 watcher-backend(Python 자동 계측, `JCode-Watcher` 저장소 `deploy/base/backend.yaml`). 둘 다 트레이스만 보내고 메트릭·로그는 Prometheus·Loki가 맡습니다. jcode-router와 jcode-generator는 아직 계측하지 않았습니다.
+- Grafana 데이터소스 `Tempo`(uid `tempo`)는 트레이스에서 같은 파드의 Loki 로그로 이동할 수 있습니다.
+
 ## 아직 없는 것
 
 - Keycloak 로그인: `key.jedutools.io` realm `JEduTools`의 `grafana` 클라이언트가 비활성 상태라 지금은 관리자 계정만 씁니다
