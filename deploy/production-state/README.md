@@ -31,7 +31,8 @@ contain the same value.
   Router must both be built from revisions that support the
   `REDIS_SENTINEL_MASTER` and `REDIS_SENTINEL_NODES` settings.
 - Do not recreate the legacy `redis` Deployment or `redis-data` PVC after the
-  HA cutover. Retain that PVC only as a temporary rollback copy.
+  HA cutover. The `redis-data` volume was deleted on 2026-12-15; its Longhorn
+  backup `retire-20261215-cc22652a` is kept until 2027-01-15.
 
 ## Restore order
 
