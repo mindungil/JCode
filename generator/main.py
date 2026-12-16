@@ -939,16 +939,15 @@ async def students_failed_handler(_request, error: WorkspaceStudentsFailed):
 
 
 _REDACT_PATH = re.compile(r"""'[^']*/[^']*'|"[^"]*/[^"]*"|(?:^|(?<=[\s(=:]))/\S*""")
-_REDACT_NUMBER = re.compile(r"[0-9]{6,}")
 
 
 def redact_reason(text: str, limit: int = 300) -> str:
-    """Strip file paths and student numbers from a failure reason before it leaves the process."""
-    return _REDACT_NUMBER.sub("<id>", _REDACT_PATH.sub("<path>", str(text)))[:limit]
+    """Strip storage paths from a failure reason before it leaves the process."""
+    return _REDACT_PATH.sub("<path>", str(text))[:limit]
 
 
 def describe_student_failure(error: Exception) -> tuple:
-    """Status and reason for the ledger, logs and the Backend, without student numbers."""
+    """Status and reason for the ledger, logs and the Backend, without storage paths."""
     if isinstance(error, HTTPException):
         status_code, reason = error.status_code, str(error.detail)
     elif isinstance(error, OSError):

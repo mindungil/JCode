@@ -5,7 +5,6 @@ OpenTelemetry packages are missing, so tests and local runs need no collector.
 """
 import logging
 import os
-import re
 import socket
 
 try:
@@ -18,18 +17,6 @@ except ImportError:  # pragma: no cover - the image always installs OpenTelemetr
 
 _providers = []
 _configured = False
-_STUDENT_NUMBER = re.compile(r"[0-9]{6,}")
-
-
-def redact_span_attributes(span) -> None:
-    """Replace student-number-like digit runs in a starting span's string attributes.
-
-    Request URLs carry deployment names that embed student numbers in the query
-    string (``?deployment_name=jcode-…-<number>-…``); traces must not keep them.
-    """
-    for key, value in list((getattr(span, "attributes", None) or {}).items()):
-        if isinstance(value, str) and _STUDENT_NUMBER.search(value):
-            span.set_attribute(key, _STUDENT_NUMBER.sub("<id>", value))
 
 
 def _trace_ref() -> str:
@@ -70,12 +57,8 @@ def setup(service_name: str) -> bool:
     from opentelemetry.sdk.metrics import MeterProvider
     from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
     from opentelemetry.sdk.resources import Resource
-    from opentelemetry.sdk.trace import SpanProcessor, TracerProvider
+    from opentelemetry.sdk.trace import TracerProvider
     from opentelemetry.sdk.trace.export import BatchSpanProcessor
-
-    class RedactingSpanProcessor(SpanProcessor):
-        def on_start(self, span, parent_context=None):  # noqa: ARG002
-            redact_span_attributes(span)
 
     # One instance per process: uvicorn runs several workers, each with its own counters.
     resource = Resource.create({
@@ -84,7 +67,6 @@ def setup(service_name: str) -> bool:
         "service.instance.id": f"{socket.gethostname()}-{os.getpid()}",
     })
     tracer_provider = TracerProvider(resource=resource)
-    tracer_provider.add_span_processor(RedactingSpanProcessor())
     tracer_provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter()))
     trace.set_tracer_provider(tracer_provider)
     interval = int(os.getenv("OTEL_METRIC_EXPORT_INTERVAL", "30000"))
@@ -103,13 +85,7 @@ def instrument_fastapi(app) -> None:
         return
     from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 
-    # The ASGI middleware re-sets request attributes after a span starts; this hook runs
-    # after that, so the URL (deployment names carry student numbers) is redacted for real.
-    FastAPIInstrumentor.instrument_app(
-        app,
-        excluded_urls="health/.*,metrics",
-        server_request_hook=lambda span, _scope: redact_span_attributes(span),
-    )
+    FastAPIInstrumentor.instrument_app(app, excluded_urls="health/.*,metrics")
 
 
 def tracer():

@@ -654,12 +654,13 @@ def test_unwritable_identity_only_fails_that_student(generator, monkeypatch, tmp
     assert len(json.loads(state.read_text(encoding="utf-8"))["processed"]) == 2
 
 
-def test_failure_reasons_carry_no_paths_or_student_numbers(generator):
+def test_failure_reasons_carry_no_storage_paths(generator):
     error = PermissionError(13, "Permission denied", "/nfs-data/workspace/os-1-202612345/hw 1/a.c")
     _status, reason = generator.describe_student_failure(error)
-    assert "202612345" not in reason and "/nfs-data" not in reason
+    assert "/nfs-data" not in reason
     assert generator.redact_reason("x: '/nfs-data/os-1-202612345/my name.c'") == "x: <path>"
-    assert generator.redact_reason("보관 경로: os-1-202612345") == "보관 경로: os-1-<id>"
+    # Student numbers are not secret to operators (12-16): only storage paths are stripped.
+    assert generator.redact_reason("보관 경로: os-1-202612345") == "보관 경로: os-1-202612345"
 
 
 def _job_spec():
@@ -742,23 +743,6 @@ def test_large_files_and_deletes_report_liveness(tmp_path, monkeypatch):
     assert len(calls) > before  # deletion signalled liveness
     copied = workspace_copy.copy_tree(source, tmp_path / "again")
     assert (tmp_path / "again" / "big.bin").read_bytes() == payload and copied.files == 31
-
-
-def test_spans_never_keep_student_numbers():
-    import telemetry
-
-    class FakeSpan:
-        def __init__(self):
-            self.attributes = {"http.url": "http://g/api/jcode/status?deployment_name=jcode-a-1-202612345-9",
-                               "http.method": "GET", "http.status_code": 200}
-
-        def set_attribute(self, key, value):
-            self.attributes[key] = value
-
-    span = FakeSpan()
-    telemetry.redact_span_attributes(span)
-    assert "202612345" not in span.attributes["http.url"] and "<id>" in span.attributes["http.url"]
-    assert span.attributes["http.status_code"] == 200
 
 
 # ------------------------------------------------------------------ second review (12-16)
