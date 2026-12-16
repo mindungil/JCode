@@ -2,13 +2,14 @@
 
 * The Generator API creates a suspended Job per operation (``submit_or_poll``)
   and answers Backend polls with the Job's state.
-* The dispatcher (``python -m workspace_jobs dispatch``) is the queue: it
-  releases suspended Jobs by priority, then age, while fewer than
-  WORKSPACE_JOB_SLOTS run. A Lease keeps a second dispatcher from admitting too.
+* Kueue admits the suspended Jobs (LocalQueue ``workspace-jobs``, one at a time,
+  by WorkloadPriorityClass then age).
+* The dispatcher (``python -m workspace_jobs dispatch``) reports the queue as
+  metrics. With WORKSPACE_DISPATCHER_ADMIT=true (the pre-Kueue mode) it also
+  releases suspended Jobs itself, by priority then age, while fewer than
+  WORKSPACE_JOB_SLOTS run; a Lease keeps a second dispatcher from admitting too.
+  Never run that mode next to Kueue: both would release Jobs.
 * The runner (``python -m workspace_jobs run``) is the Job's container.
-
-Job labels follow Kueue's (queue-name, priority-class), so the dispatcher can be
-replaced by Kueue once the cluster runs a Kubernetes version Kueue supports.
 """
 import contextlib
 import datetime
@@ -78,6 +79,11 @@ def job_namespace() -> str:
 
 def job_slots() -> int:
     return max(1, int(os.getenv("WORKSPACE_JOB_SLOTS", "1")))
+
+
+def dispatcher_admits() -> bool:
+    """Whether the dispatcher releases Jobs itself; off once Kueue admits them."""
+    return os.getenv("WORKSPACE_DISPATCHER_ADMIT", "true").strip().lower() not in ("false", "0", "no", "off")
 
 
 def job_name(operation_key: str) -> str:
@@ -235,7 +241,7 @@ def build_job(operation: str, operation_key: str, fingerprint: str, namespace: s
         PRIORITY_LABEL: priority,
         "app.kubernetes.io/name": "jcode-workspace-job",
         "app.kubernetes.io/part-of": "jcode",
-        # Kueue-compatible, unused until Kueue replaces the dispatcher.
+        # Kueue admits the Job through this LocalQueue and orders it by the WorkloadPriorityClass.
         "kueue.x-k8s.io/queue-name": "workspace-jobs",
         "kueue.x-k8s.io/priority-class": f"workspace-{priority}",
     }
@@ -496,6 +502,8 @@ class Dispatcher:
         # Finished Jobs already counted; None until the first listing, which only seeds it so
         # a restart does not count Jobs that finished earlier (they live for the Job TTL).
         self.finished_seen: Optional[set] = None
+        # Same for Jobs seen running, so an admission by Kueue is counted once.
+        self.started_seen: Optional[set] = None
         meter = telemetry.meter()
         self.admissions = meter.create_counter(
             "jcode.workspace.queue.admissions", unit="{job}", description="Jobs released by the dispatcher") if meter else None
@@ -611,7 +619,28 @@ class Dispatcher:
                         labels["operation"], result)
         self.finished_seen = names
 
+    def count_started(self, running: list) -> None:
+        """Record each admission made by Kueue once, when its Job is first seen running."""
+        names = {job.metadata.name for job in running}
+        if self.started_seen is None:
+            self.started_seen = names
+            return
+        for job in running:
+            if job.metadata.name in self.started_seen:
+                continue
+            operation = (job.metadata.labels or {}).get(OPERATION_LABEL, "unknown")
+            started = _parse_time(job.status.start_time) if job.status and job.status.start_time else time.time()
+            waited = max(0.0, started - _parse_time(job.metadata.creation_timestamp))
+            if self.admissions is not None:
+                self.admissions.add(1, {"operation": operation})
+                self.wait.record(waited, {"operation": operation})
+            logger.info("Workspace job 실행 허가(Kueue): job=%s operation=%s waited=%.0fs", job.metadata.name,
+                        operation, waited)
+        self.started_seen = names
+
     def tick(self) -> None:
+        admits = dispatcher_admits()
+        # Held in both modes: the leader="1" slots series is what alerting watches for liveness.
         leader = self.hold_lease()
         jobs = list_workspace_jobs(self.batch)
         self.count_finished(jobs)
@@ -619,7 +648,10 @@ class Dispatcher:
         running = [job for job in jobs if job_state(job) == "running"]
         now = time.time()
         admitted: List[str] = []
-        if leader:
+        if not admits:
+            if leader:
+                self.count_started(running)
+        elif leader:
             for job in queued[: max(0, job_slots() - len(running))]:
                 annotations = {ADMITTED_ANNOTATION: str(int(now))}
                 body = {"metadata": {"annotations": annotations, "resourceVersion": job.metadata.resource_version},
@@ -658,7 +690,8 @@ class Dispatcher:
         interval = float(os.getenv("WORKSPACE_DISPATCH_INTERVAL_SECONDS", "5"))
         stop = threading.Event()
         signal.signal(signal.SIGTERM, lambda *_: stop.set())
-        logger.info("Workspace job dispatcher 시작: slots=%d namespace=%s", job_slots(), job_namespace())
+        logger.info("Workspace job dispatcher 시작: slots=%d namespace=%s admits=%s", job_slots(), job_namespace(),
+                    dispatcher_admits())
         alive = Path(os.getenv("WORKSPACE_DISPATCHER_ALIVE_FILE", "/tmp/dispatcher-alive"))
         while not stop.is_set():
             try:

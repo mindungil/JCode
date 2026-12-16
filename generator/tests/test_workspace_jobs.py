@@ -458,6 +458,26 @@ def test_dispatcher_counts_each_finished_job_once_and_not_after_restart(monkeypa
     assert counted == [{"operation": "finalize-assignment", "result": "failed", "reason": "BackoffLimitExceeded"}]
 
 
+
+def test_dispatcher_under_kueue_never_releases_jobs_and_counts_admissions_once(monkeypatch):
+    monkeypatch.setenv("WORKSPACE_DISPATCHER_ADMIT", "false")
+    batch = FakeBatch([fake_job("wsjob-running-before", state="running"), fake_job("wsjob-q", created=10)])
+    dispatcher = make_dispatcher(monkeypatch, batch)
+    admitted, waits = [], []
+    dispatcher.admissions = SimpleNamespace(add=lambda value, labels: admitted.append(labels["operation"]))
+    dispatcher.wait = SimpleNamespace(record=lambda value, labels: waits.append(value))
+    dispatcher.tick()  # seeds: the running Job was admitted before this dispatcher started
+    assert batch.patched == [] and admitted == []
+    assert dispatcher.snapshot["leader"] == 1  # liveness for alerting still comes from the Lease
+    kueue_admitted = fake_job("wsjob-q", state="running", created=10)
+    kueue_admitted.status.start_time = datetime.datetime.fromtimestamp(1_700_000_070, datetime.timezone.utc)
+    batch.jobs["wsjob-q"] = kueue_admitted
+    dispatcher.tick()
+    dispatcher.tick()
+    assert batch.patched == [] and admitted == ["finalize-assignment"] and waits == [60.0]
+    assert dispatcher.snapshot["queued"] == {} and dispatcher.snapshot["running"] == {
+        ("finalize-assignment", "normal"): 2}
+
 # ------------------------------------------------------------------ review regressions (12-16)
 
 def make_student_venv_project(root):
