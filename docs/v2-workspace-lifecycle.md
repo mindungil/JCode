@@ -124,6 +124,28 @@ GitHub에는 상태 모델, API 계약, migration, Generator 파일 처리, Depl
   `WORKSPACE_OPERATION_BATCH_SIZE`명, `WORKSPACE_OPERATION_BATCH_SECONDS`까지만 처리합니다.
   Generator는 공유 NFS의 idempotency 원장과 학생별 잠금을 사용하고 Backend는
   `completed=false`를 재시도 실패가 아닌 진행 중 상태로 다룹니다.
+- 최종본·과제 보관·과제 복원·탈퇴 보관은 복사량이 커서 작업 큐로 처리합니다.
+  Backend는 `X-Workspace-Batch-Protocol: 2`로 요청하고 Generator는 첫 요청에서 IDE 종료만
+  바로 처리한 뒤 suspend된 Kubernetes Job(`wsjob-<키 해시>`)을 만들고 곧바로
+  `completed=false`, `retry_after_seconds`(대기 30초, 실행 15초)로 응답합니다.
+  `jcode-workspace-dispatcher`가 Lease를 잡고 우선순위(복원 > 최종본 > 보관·탈퇴), 등록 순서대로
+  `WORKSPACE_JOB_SLOTS`(기본 1)개씩 Job을 실행합니다. Job은 같은 이미지로 NFS만 사용하고
+  API 토큰과 서비스 secret을 받지 않습니다. 끝난 결과는 `.jcode-operations/<해시>.result.json`에
+  남고, 실패한 Job은 다음 polling에서 삭제되어 Backend 재시도 때 원장에서 이어서 처리합니다.
+  Job 라벨은 Kueue(`kueue.x-k8s.io/queue-name`)와 호환되므로 Kubernetes 1.34 이상에서는
+  디스패처를 Kueue로 바꿀 수 있습니다. 되돌릴 때는 Backend의
+  `workspace.lifecycle.job-queue-enabled=false`(protocol 1, 요청 안에서 배치 처리) 또는
+  Generator의 `WORKSPACE_JOBS_ENABLED=false`를 사용합니다.
+- 학생 한 명의 실패는 그 학생만 원장(`failed`)에 기록하고 나머지를 계속 처리합니다. 실패한
+  학생은 다음 실행에서 마지막에 다시 시도하고, 실패한 학생만 남으면 오류로 응답해 Backend가
+  backoff합니다. 공간 부족·읽기 전용·stale handle·I/O 오류처럼 모든 학생에게 반복될 오류와
+  연속 5회 실패는 즉시 작업 전체를 멈춥니다. 복사 전에 대상 볼륨의 여유 공간과 inode를
+  확인합니다(여유 2 GiB 또는 5% 남김).
+- 보관 복사는 학생 가상환경(`pyvenv.cfg`가 있는 디렉터리)을 빼고 패키지 목록
+  `<이름>.requirements.txt`를 남깁니다. 읽지 못한 파일은 작업을 실패시키지 않고
+  `.jcode-archive.json`에 기록합니다. 복사는 임시 디렉터리에서 끝낸 뒤 잠금 소유를 확인하고
+  `os.replace`로 게시하며, 복원도 같은 방식이라 실패 시 반쯤 채워진 Workspace가 남지 않습니다.
+  15분 동안 복사 진행이 없으면 잠금 갱신을 멈추고 Job도 스스로 끝내 다른 실행이 이어받습니다.
 - `REPLACE_ALL`은 기존 디렉터리를 먼저 지우지 않습니다. 새 디렉터리를 완성하고 소유권과
   검증을 마친 뒤 원자적으로 교환합니다.
 - PostgreSQL을 수업 역할의 원본으로 사용합니다. 관리자 승격 캐시는 DB 커밋 후
