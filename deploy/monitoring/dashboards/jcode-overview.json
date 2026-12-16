@@ -129,7 +129,7 @@
       "type": "stat",
       "id": 3,
       "title": "요청/초 (평균)",
-      "description": "ingress 전체 요청 (HAProxy 헬스체크 제외), 선택 기간 평균",
+      "description": "Gateway(Envoy)를 지난 전체 요청 (HAProxy 헬스체크·Prometheus 제외), 선택 기간 평균. 12-16 23:00 이전은 ingress-nginx 시절이라 빠짐",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -146,7 +146,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(increase(nginx_ingress_controller_requests{ingress!=\"monitoring-ingress\"}[$__range])) / $__range_s",
+          "expr": "sum(increase(envoy_cluster_upstream_rq_total{envoy_cluster_name=~\"httproute/.*\",envoy_cluster_name!~\"httproute/monitoring/prometheus/.*\"}[$__range])) / $__range_s",
           "legendFormat": "",
           "refId": "A",
           "instant": true,
@@ -209,7 +209,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "(sum(rate(nginx_ingress_controller_requests{ingress!=\"monitoring-ingress\",status=~\"5..\"}[$__range])) or vector(0)) / clamp_min(sum(rate(nginx_ingress_controller_requests{ingress!=\"monitoring-ingress\"}[$__range])), 0.000001)",
+          "expr": "(sum(rate(envoy_cluster_upstream_rq_xx{envoy_cluster_name=~\"httproute/.*\",envoy_cluster_name!~\"httproute/monitoring/prometheus/.*\",envoy_response_code_class=\"5\"}[$__range])) or vector(0)) / clamp_min(sum(rate(envoy_cluster_upstream_rq_xx{envoy_cluster_name=~\"httproute/.*\",envoy_cluster_name!~\"httproute/monitoring/prometheus/.*\"}[$__range])), 0.000001)",
           "legendFormat": "",
           "refId": "A",
           "instant": true,
@@ -280,7 +280,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "histogram_quantile(0.95, sum by (le) (increase(nginx_ingress_controller_request_duration_seconds_bucket{ingress!~\"monitoring-ingress|jcode-router-ingress\"}[$__range])))",
+          "expr": "histogram_quantile(0.95, sum by (le) (increase(envoy_cluster_upstream_rq_time_bucket{envoy_cluster_name=~\"httproute/.*\",envoy_cluster_name!~\"httproute/(monitoring/prometheus|watcher/jcode-router)/.*\"}[$__range]))) / 1000",
           "legendFormat": "",
           "refId": "A",
           "instant": true,
@@ -1907,8 +1907,8 @@
     {
       "type": "timeseries",
       "id": 30,
-      "title": "도메인별 요청/초",
-      "description": "ingress host별 요청 수 (헬스체크 제외). 각 점은 그 구간 평균.",
+      "title": "라우트별 요청/초",
+      "description": "Gateway 라우트(네임스페이스/HTTPRoute)별 요청 수 (헬스체크·Prometheus 제외). 각 점은 그 구간 평균.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -1925,8 +1925,8 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum by (host) (rate(nginx_ingress_controller_requests{ingress!=\"monitoring-ingress\"}[$__rate_interval]))",
-          "legendFormat": "{{host}}",
+          "expr": "sum by (route) (label_replace(rate(envoy_cluster_upstream_rq_total{envoy_cluster_name=~\"httproute/.*\",envoy_cluster_name!~\"httproute/monitoring/prometheus/.*\"}[$__rate_interval]), \"route\", \"$1\", \"envoy_cluster_name\", \"httproute/([^/]+/[^/]+)/.*\"))",
+          "legendFormat": "{{route}}",
           "refId": "A"
         }
       ],
@@ -1986,7 +1986,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum by (code) (label_replace(rate(nginx_ingress_controller_requests{ingress!=\"monitoring-ingress\"}[$__rate_interval]), \"code\", \"${1}xx\", \"status\", \"([0-9]).*\"))",
+          "expr": "sum by (code) (label_replace(rate(envoy_cluster_upstream_rq_xx{envoy_cluster_name=~\"httproute/.*\",envoy_cluster_name!~\"httproute/monitoring/prometheus/.*\"}[$__rate_interval]), \"code\", \"${1}xx\", \"envoy_response_code_class\", \"([0-9])\"))",
           "legendFormat": "{{code}}",
           "refId": "A"
         }
