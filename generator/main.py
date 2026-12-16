@@ -3709,7 +3709,7 @@ async def provision_assignment_workspace(
         "provision-assignment",
         operation_fingerprint("provision-assignment", request),
         provision,
-        bounded=batch_protocol == "1",
+        bounded=batch_protocol_version(batch_protocol) in ("1", "2"),
     )
     return {"workspace_key": workspace_key, **result}
 
@@ -3788,7 +3788,7 @@ async def distribute_starter_artifact(
         "distribute-starter",
         operation_fingerprint("distribute-starter", request),
         distribute,
-        bounded=batch_protocol == "1",
+        bounded=batch_protocol_version(batch_protocol) in ("1", "2"),
     )
     return {"workspace_key": workspace_key, **result}
 
@@ -4055,8 +4055,7 @@ def run_workspace_operation(spec: dict, progress: WorkspaceProgress, should_stop
     namespace = spec["namespace"]
     if operation == "archive-student":
         request = StudentArchiveRequest(**spec["request"])
-        return {**move_student_workspace_to_archive(request, namespace, spec["operation_key"], progress),
-                "completed": True}
+        return move_student_workspace_to_archive(request, namespace, spec["operation_key"], progress)
     model, build_worker = WORKSPACE_BATCH_OPERATIONS[operation]
     request = model(**spec["request"])
     return process_workspace_batch(
@@ -4194,6 +4193,7 @@ def stop_student_jcodes(request: StudentArchiveRequest, namespace: str, source: 
             "archived": True,
             "archive_key": request.archive_key,
             "namespace_reused": True,
+            "completed": True,
         }
     verify_course_namespace(core_api, namespace, request.course_id)
     apps_api = client.AppsV1Api()
@@ -4260,7 +4260,7 @@ def move_student_workspace_to_archive(
                         "membership-archive",
                         idempotency_key,
                     )
-    return {"archived": True, "archive_key": request.archive_key}
+    return {"archived": True, "archive_key": request.archive_key, "completed": True}
 
 
 def archive_student_workspace_sync(
