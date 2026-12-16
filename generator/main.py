@@ -1077,8 +1077,9 @@ def process_workspace_batch(
                     delta = worker(student_dir)
                 except StorageFailure as error:
                     save()
-                    telemetry.record_operation(operation_name, "storage_failure",
-                                               time.monotonic() - started, "inline" if bounded else "job")
+                    if bounded:
+                        telemetry.record_operation(operation_name, "storage_failure",
+                                                   time.monotonic() - started, "inline")
                     logger.error("Workspace 작업 중단(저장소): operation=%s code=%s detail=%s",
                                  operation_name, error.code, error.detail)
                     raise
@@ -1151,13 +1152,13 @@ def process_workspace_batch(
             # report an error so the Backend counts an attempt and backs off.
             if remaining <= set(failed) and set(failed) <= retried_failures:
                 first = failed[sorted(failed)[0]]
-                outcome = "students_failed"
-                telemetry.record_operation(operation_name, outcome, time.monotonic() - started,
-                                           "inline" if bounded else "job")
+                if bounded:
+                    telemetry.record_operation(operation_name, "students_failed",
+                                               time.monotonic() - started, "inline")
                 raise WorkspaceStudentsFailed(len(failed), first["reason"], int(first.get("status", 500)))
-        outcome = "completed" if completed else "pending"
-        telemetry.record_operation(operation_name, outcome, time.monotonic() - started,
-                                   "inline" if bounded else "job")
+        if bounded:
+            telemetry.record_operation(operation_name, "completed" if completed else "pending",
+                                       time.monotonic() - started, "inline")
         return response
 
 

@@ -59,6 +59,16 @@ EXIT_STUDENTS = 5
 EXIT_INTERRUPTED = 6
 EXIT_BUSY = 7
 TERMINATION_LOG = "/dev/termination-log"
+# Bounded label values for jcode.workspace.operation.duration{outcome}.
+EXIT_OUTCOMES = {
+    EXIT_CRASH: "error",
+    EXIT_REQUEST: "rejected",
+    EXIT_STORAGE: "storage_failure",
+    EXIT_STALLED: "stalled",
+    EXIT_STUDENTS: "students_failed",
+    EXIT_INTERRUPTED: "interrupted",
+    EXIT_BUSY: "lock_busy",
+}
 
 
 def job_namespace() -> str:
@@ -456,7 +466,7 @@ def run() -> int:
         telemetry.record_operation(operation, "completed", elapsed, "job")
         telemetry.shutdown()
         return EXIT_OK
-    telemetry.record_operation(operation, reason.split(":", 1)[0] or "failed", elapsed, "job")
+    telemetry.record_operation(operation, EXIT_OUTCOMES.get(code, "error"), elapsed, "job")
     _terminate(code, status, reason)
     return code
 
