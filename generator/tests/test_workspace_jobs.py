@@ -292,7 +292,8 @@ def fake_job(name, state="queued", priority="normal", created=0, fingerprint="fp
     conditions = []
     if state in ("succeeded", "failed"):
         conditions.append(SimpleNamespace(type="Complete" if state == "succeeded" else "Failed",
-                                          status="True", reason="BackoffLimitExceeded"))
+                                          status="True", reason="BackoffLimitExceeded",
+                                          last_transition_time=None))
     return SimpleNamespace(
         metadata=SimpleNamespace(
             name=name, labels={"jcode.io/priority": priority, "jcode.io/operation": "finalize-assignment"},
@@ -301,7 +302,7 @@ def fake_job(name, state="queued", priority="normal", created=0, fingerprint="fp
             deletion_timestamp=None,
         ),
         spec=SimpleNamespace(suspend=state == "queued"),
-        status=SimpleNamespace(conditions=conditions),
+        status=SimpleNamespace(conditions=conditions, start_time=None, completion_time=None),
     )
 
 
@@ -436,3 +437,17 @@ def test_dispatcher_without_lease_only_observes(monkeypatch):
         holder_identity="other", renew_time=now, lease_duration_seconds=30, acquire_time=now))
     dispatcher.tick()
     assert batch.patched == [] and dispatcher.snapshot["leader"] == 0
+
+
+def test_dispatcher_counts_each_finished_job_once_and_not_after_restart(monkeypatch):
+    batch = FakeBatch([fake_job("wsjob-old", state="succeeded")])
+    dispatcher = make_dispatcher(monkeypatch, batch)
+    counted = []
+    dispatcher.finished = SimpleNamespace(add=lambda value, labels: counted.append(labels))
+    dispatcher.run_time = SimpleNamespace(record=lambda value, labels: None)
+    dispatcher.tick()  # seeds: the Job finished before this dispatcher started
+    batch.jobs["wsjob-new"] = fake_job("wsjob-new", state="failed")
+    batch.jobs["wsjob-new"].status.start_time = None
+    dispatcher.tick()
+    dispatcher.tick()
+    assert counted == [{"operation": "finalize-assignment", "result": "failed", "reason": "BackoffLimitExceeded"}]

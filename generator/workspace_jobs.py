@@ -481,11 +481,19 @@ class Dispatcher:
         self.lease_name = os.getenv("WORKSPACE_DISPATCHER_LEASE", "jcode-workspace-dispatcher")
         self.lease_seconds = 30
         self.snapshot: Dict[str, object] = {"queued": {}, "running": {}, "oldest_wait": 0.0, "leader": 0}
+        # Finished Jobs already counted; None until the first listing, which only seeds it so
+        # a restart does not count Jobs that finished earlier (they live for the Job TTL).
+        self.finished_seen: Optional[set] = None
         meter = telemetry.meter()
         self.admissions = meter.create_counter(
             "jcode.workspace.queue.admissions", unit="{job}", description="Jobs released by the dispatcher") if meter else None
         self.wait = meter.create_histogram(
             "jcode.workspace.queue.wait", unit="s", description="Time a job waited in the queue") if meter else None
+        # Counted here rather than in the Job: a Job killed by OOM or its deadline cannot report itself.
+        self.finished = meter.create_counter(
+            "jcode.workspace.queue.finished", unit="{job}", description="Jobs that ended, by result") if meter else None
+        self.run_time = meter.create_histogram(
+            "jcode.workspace.job.duration", unit="s", description="Run time of finished jobs") if meter else None
         if meter:
             meter.create_observable_gauge(
                 "jcode.workspace.queue.jobs", callbacks=[self._observe_jobs], unit="{job}",
@@ -558,9 +566,36 @@ class Dispatcher:
                 return False
             raise
 
+    def count_finished(self, jobs: list) -> None:
+        finished = [job for job in jobs if job_state(job) in ("succeeded", "failed")]
+        names = {job.metadata.name for job in finished}
+        if self.finished_seen is None:
+            self.finished_seen = names
+            return
+        for job in finished:
+            if job.metadata.name in self.finished_seen:
+                continue
+            result = job_state(job)
+            labels = {"operation": (job.metadata.labels or {}).get(OPERATION_LABEL, "unknown"), "result": result}
+            condition = next((item for item in job.status.conditions or []
+                              if item.status == "True" and item.type in ("Complete", "Failed")), None)
+            if condition is not None and result == "failed":
+                labels["reason"] = condition.reason or "Failed"
+            if self.finished is not None:
+                self.finished.add(1, labels)
+            started = _parse_time(job.status.start_time) if job.status else 0.0
+            ended = _parse_time(job.status.completion_time) if result == "succeeded" else (
+                _parse_time(condition.last_transition_time) if condition is not None else 0.0)
+            if self.run_time is not None and started and ended >= started:
+                self.run_time.record(ended - started, {"operation": labels["operation"], "result": result})
+            logger.info("Workspace job 종료: job=%s operation=%s result=%s", job.metadata.name,
+                        labels["operation"], result)
+        self.finished_seen = names
+
     def tick(self) -> None:
         leader = self.hold_lease()
         jobs = list_workspace_jobs(self.batch)
+        self.count_finished(jobs)
         queued = sorted((job for job in jobs if job_state(job) == "queued"), key=queue_order_key)
         running = [job for job in jobs if job_state(job) == "running"]
         now = time.time()
