@@ -759,3 +759,75 @@ def test_spans_never_keep_student_numbers():
     telemetry.redact_span_attributes(span)
     assert "202612345" not in span.attributes["http.url"] and "<id>" in span.attributes["http.url"]
     assert span.attributes["http.status_code"] == 200
+
+
+# ------------------------------------------------------------------ second review (12-16)
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+def test_moved_source_with_read_only_folders_is_fully_removed(generator, monkeypatch, tmp_path):
+    source = tmp_path / "workspace" / "s1" / "assignment-1"
+    (source / "locked" / "deep").mkdir(parents=True)
+    (source / "locked" / "deep" / "a.txt").write_text("a", encoding="utf-8")
+    (source / "locked" / "deep").chmod(0o555)
+    (source / "locked").chmod(0o500)
+    destination = tmp_path / "archive" / "s1" / "assignment-1"
+    _force_cross_volume(monkeypatch, generator, source)
+    monkeypatch.setenv("WORKSPACE_ARCHIVE_FREE_MARGIN_BYTES", "0")
+    monkeypatch.setenv("WORKSPACE_ARCHIVE_FREE_MARGIN_RATIO", "0")
+    try:
+        generator.move_directory_safely(source, destination, {"k": 1})
+        assert not source.exists() and not list(source.parent.iterdir())
+        assert (destination / "locked" / "deep" / "a.txt").exists()
+    finally:
+        for path in (destination / "locked" / "deep", destination / "locked"):
+            if path.exists():
+                path.chmod(0o755)
+
+
+def test_failed_leftover_removal_is_reported(monkeypatch, tmp_path):
+    source = tmp_path / "s1" / "assignment-1"
+    source.mkdir(parents=True)
+    leftover = tmp_path / "s1" / ".assignment-1.moved-abc"
+    leftover.mkdir()
+    monkeypatch.setattr(workspace_copy, "remove_tree", lambda _path: False)
+    with pytest.raises(OSError):
+        workspace_copy.remove_moved_leftovers(source)
+    with pytest.raises(OSError):
+        workspace_copy.discard_moved_source(source)
+
+
+def test_student_files_named_python_in_venv_lib_are_kept(tmp_path):
+    venv = tmp_path / "src" / "env"
+    make_venv(venv)
+    (venv / "include" / "python_ext.h").write_text("int y;", encoding="utf-8")
+    lib_only = tmp_path / "src" / "env2"
+    make_venv(lib_only)
+    for child in (lib_only / "lib").iterdir():
+        workspace_copy.remove_tree(child)
+    (lib_only / "lib" / "python_helpers.py").write_text("x = 1", encoding="utf-8")
+    workspace_copy.copy_tree(tmp_path / "src", tmp_path / "dst")
+    assert (tmp_path / "dst" / "env" / "include" / "python_ext.h").exists()
+    assert (tmp_path / "dst" / "env2" / "lib" / "python_helpers.py").exists()
+    assert not (tmp_path / "dst" / "env" / "lib").exists()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+def test_read_only_assignment_folder_is_finalized(generator, monkeypatch, tmp_path):
+    assignments = course(generator, monkeypatch, tmp_path, students=("20260001",))
+    make_venv(assignments[0] / "sub" / ".venv")
+    (assignments[0] / "sub").chmod(0o555)
+    assignments[0].chmod(0o555)
+    final = generator.resolve_below(tmp_path / "archive", "final/os-1/assignment-7/1/os-1-20260001")
+    try:
+        assert generator.copy_directory_immutable(assignments[0], final, {"k": 1}) is True
+        assert (final / "answer.py").exists() and (final / workspace_copy.ARCHIVE_MANIFEST).exists()
+        assert (final / "sub" / ".venv.requirements.txt").exists()
+    finally:
+        assignments[0].chmod(0o755)
+        (assignments[0] / "sub").chmod(0o755)
+
+
+def test_undecodable_identity_is_treated_as_missing(generator, tmp_path):
+    (tmp_path / ".jcode").mkdir()
+    (tmp_path / ".jcode" / "workspace-id").write_bytes(b"\xff\xfe")
+    assert generator.read_workspace_identity(tmp_path) is None

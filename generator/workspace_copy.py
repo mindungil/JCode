@@ -9,6 +9,8 @@ import contextvars
 import errno
 import json
 import os
+import re
+import stat
 import shutil
 import time
 from dataclasses import dataclass, field
@@ -109,12 +111,20 @@ def is_virtualenv(path: Path) -> bool:
         return False
 
 
+_INTERPRETER_DIR = re.compile(r"python[0-9]+(\.[0-9]+)?t?")
+
+
 def _only_python_children(directory: Path) -> bool:
+    """True when ``directory`` holds only interpreter directories (python3.12, site-packages)."""
     try:
-        names = os.listdir(directory)
+        entries = list(os.scandir(directory))
     except OSError:
         return False
-    return all(name.startswith("python") or name in ("site", "site-packages") for name in names)
+    return all(
+        entry.is_dir(follow_symlinks=False)
+        and (_INTERPRETER_DIR.fullmatch(entry.name) or entry.name in ("site", "site-packages"))
+        for entry in entries
+    )
 
 
 def virtualenv_managed_entries(path: Path) -> frozenset:
@@ -156,6 +166,48 @@ def report_activity(counter: List[int]) -> None:
         report_progress(0, 0)
 
 
+def _delete_bottom_up(path: Path, counter: List[int]) -> None:
+    for current, directories, files in os.walk(path, topdown=False):
+        for name in files:
+            try:
+                os.unlink(os.path.join(current, name))
+            except OSError:
+                pass
+            report_activity(counter)
+        for name in directories:
+            child = os.path.join(current, name)
+            try:
+                if os.path.islink(child):
+                    os.unlink(child)
+                else:
+                    os.rmdir(child)
+            except OSError:
+                pass
+            report_activity(counter)
+    try:
+        os.rmdir(path)
+    except OSError:
+        pass
+
+
+def _restore_owner_access(path: Path, counter: List[int]) -> None:
+    """Give every directory below ``path`` back owner rwx (students can chmod their own folders)."""
+    stack = [str(path)]
+    while stack:
+        current = stack.pop()
+        try:
+            mode = os.lstat(current).st_mode
+            if stat.S_ISDIR(mode) and (mode & 0o700) != 0o700:
+                os.chmod(current, stat.S_IMODE(mode) | 0o700)
+            entries = list(os.scandir(current))
+        except OSError:
+            continue
+        for entry in entries:
+            report_activity(counter)
+            if entry.is_dir(follow_symlinks=False):
+                stack.append(entry.path)
+
+
 def remove_tree(path: Path) -> bool:
     """Delete ``path`` bottom-up while reporting liveness; True when it is gone."""
     counter = [0]
@@ -167,34 +219,11 @@ def remove_tree(path: Path) -> bool:
         except OSError:
             return False
         return True
-    for current, directories, files in os.walk(path, topdown=False):
-        for name in files:
-            try:
-                os.unlink(os.path.join(current, name))
-            except FileNotFoundError:
-                pass
-            except OSError:
-                pass
-            report_activity(counter)
-        for name in directories:
-            child = os.path.join(current, name)
-            try:
-                if os.path.islink(child):
-                    os.unlink(child)
-                else:
-                    os.rmdir(child)
-            except FileNotFoundError:
-                pass
-            except OSError:
-                pass
-            report_activity(counter)
-    try:
-        os.rmdir(path)
-    except FileNotFoundError:
-        pass
-    except OSError:
-        return False
-    return True
+    _delete_bottom_up(path, counter)
+    if os.path.lexists(path):
+        _restore_owner_access(path, counter)
+        _delete_bottom_up(path, counter)
+    return not os.path.lexists(path)
 
 
 def _dist_name_version(stem: str) -> Optional[Tuple[str, str]]:
@@ -392,11 +421,25 @@ def copy_tree(source: Path, destination: Path, exclude_virtualenvs: bool = True)
     _copy_directory(source, destination, Path("."), report, exclude_virtualenvs)
     if not destination.is_dir():
         raise OSError(errno.EIO, "archive destination was not created", str(destination))
+    # copystat mirrors a student's read-only folder; our notes and markers still go in.
+    mode = os.lstat(destination).st_mode
+    if (mode & 0o700) != 0o700:
+        os.chmod(destination, stat.S_IMODE(mode) | 0o700)
     write_archive_notes(destination, report)
     collector = REPORTS.get()
     if collector is not None:
         collector.append(report)
     return report
+
+
+def _write_note(path: Path, text: str) -> None:
+    try:
+        path.write_text(text, encoding="utf-8")
+    except PermissionError:
+        # The copied folder kept a student's read-only mode; we own it, so open it up.
+        mode = os.lstat(path.parent).st_mode
+        os.chmod(path.parent, stat.S_IMODE(mode) | 0o700)
+        path.write_text(text, encoding="utf-8")
 
 
 def write_archive_notes(destination: Path, report: CopyReport) -> None:
@@ -416,7 +459,12 @@ def write_archive_notes(destination: Path, report: CopyReport) -> None:
             f"#   python3 -m venv {target} && {target}/bin/pip install -r {requirements.name}",
             *venv["packages"],
         ]
-        requirements.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        try:
+            _write_note(requirements, "\n".join(lines) + "\n")
+        except OSError as error:
+            if storage_failure_code(error):
+                raise StorageFailure(storage_failure_code(error), "notes") from error
+            continue  # the manifest still names the virtualenv
         venv["requirements"] = str(requirements.relative_to(destination))
         venv["package_count"] = len(venv["packages"])
     (destination / ARCHIVE_MANIFEST).write_text(
@@ -442,8 +490,8 @@ def remove_moved_leftovers(source: Path) -> None:
         return
     prefix = f".{source.name}.moved-"
     for candidate in parent.iterdir():
-        if candidate.name.startswith(prefix):
-            remove_tree(candidate)
+        if candidate.name.startswith(prefix) and not remove_tree(candidate):
+            raise OSError(errno.EBUSY, "leftover of a moved source could not be removed")
 
 
 def discard_moved_source(source: Path) -> None:
@@ -458,10 +506,10 @@ def discard_moved_source(source: Path) -> None:
     try:
         source.rename(trash)
     except OSError:
-        if not remove_tree(source):
-            raise OSError(errno.EBUSY, "moved source could not be removed")
-        return
-    remove_tree(trash)
+        trash = source
+    if not remove_tree(trash):
+        # The archive is published; fail loudly so the leftover is retried, not forgotten.
+        raise OSError(errno.EBUSY, "moved source could not be removed")
 
 
 def is_complete_copy(source: Path, destination: Path, exclude_virtualenvs: bool = True) -> bool:
@@ -494,7 +542,7 @@ def is_complete_copy(source: Path, destination: Path, exclude_virtualenvs: bool 
                     original = entry.stat(follow_symlinks=False)
                     duplicate = copied.lstat()
                     if (duplicate.st_size != original.st_size
-                            or int(duplicate.st_mtime) != int(original.st_mtime)):
+                            or duplicate.st_mtime_ns // 10 ** 9 != original.st_mtime_ns // 10 ** 9):
                         return False
             except FileNotFoundError:
                 if os.path.lexists(entry.path):
@@ -517,9 +565,11 @@ def prune_virtualenvs(root: Path) -> CopyReport:
     Same rule as the copy: the student's own files inside a virtualenv stay.
     """
     report = CopyReport()
+    counter = [0]
     stack = [(root, Path("."))]
     while stack:
         current, relative = stack.pop()
+        report_activity(counter)
         try:
             entries = list(os.scandir(current))
         except OSError as error:

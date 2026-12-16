@@ -103,7 +103,13 @@ def instrument_fastapi(app) -> None:
         return
     from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 
-    FastAPIInstrumentor.instrument_app(app, excluded_urls="health/.*,metrics")
+    # The ASGI middleware re-sets request attributes after a span starts; this hook runs
+    # after that, so the URL (deployment names carry student numbers) is redacted for real.
+    FastAPIInstrumentor.instrument_app(
+        app,
+        excluded_urls="health/.*,metrics",
+        server_request_hook=lambda span, _scope: redact_span_attributes(span),
+    )
 
 
 def tracer():

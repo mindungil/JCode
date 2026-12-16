@@ -408,7 +408,7 @@ def _execute(main, spec: dict, progress, stop_requested: threading.Event):
             return code, error.status_code, redact(str(error.detail)), None
         except Exception as error:  # noqa: BLE001
             logger.error("Workspace job 예외: %s",
-                         redact("".join(traceback.format_exception(type(error), error, error.__traceback__)), 4000))
+                         redact("".join(traceback.format_exception(type(error), error, error.__traceback__))[-4000:], 4000))
             return EXIT_CRASH, 500, redact(f"{type(error).__name__}: {error}"), None
         if busy or result.get("in_progress"):
             # Another runner (or an old inline request) still holds the lease.

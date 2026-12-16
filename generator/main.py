@@ -692,7 +692,7 @@ def read_workspace_identity(student_dir: Path) -> Optional[str]:
         return None
     try:
         value = identity.read_text(encoding="ascii").strip()
-    except OSError:
+    except (OSError, ValueError):
         return None
     return value if re.fullmatch(r"[0-9a-f]{32}", value) else None
 
@@ -934,7 +934,7 @@ async def storage_failure_handler(_request, error: StorageFailure):
 async def students_failed_handler(_request, error: WorkspaceStudentsFailed):
     return JSONResponse(
         status_code=error.status_code if 400 <= error.status_code < 600 else 500,
-        content={"detail": f"workspace_students_failed:{error.count}:{error.reason}"[:500]},
+        content={"detail": redact_reason(f"workspace_students_failed:{error.count}:{error.reason}", 500)},
     )
 
 
