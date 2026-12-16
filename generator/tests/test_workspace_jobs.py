@@ -1,0 +1,438 @@
+import datetime
+import json
+import os
+import time
+from types import SimpleNamespace
+
+import pytest
+
+import workspace_copy
+import workspace_jobs
+
+
+def make_venv(root, packages=("requests-2.32.3", "numpy-2.1.0")):
+    (root / "bin").mkdir(parents=True)
+    (root / "pyvenv.cfg").write_text("home = /usr/bin\nversion_info = 3.13.5\n", encoding="utf-8")
+    site = root / "lib" / "python3.13" / "site-packages"
+    site.mkdir(parents=True)
+    for package in packages:
+        (site / f"{package}.dist-info").mkdir()
+        (site / f"{package}.dist-info" / "RECORD").write_text("x", encoding="utf-8")
+    (site / "big.so").write_bytes(b"\0" * 4096)
+
+
+def course(generator, monkeypatch, tmp_path, students=("20260001", "20260002", "20260003")):
+    monkeypatch.setattr(generator, "NFS_MOUNT_PATH", str(tmp_path))
+    monkeypatch.setattr(generator, "COURSE_NAMESPACE_PREFIX", "jcode-")
+    monkeypatch.setattr(generator, "get_workspace_archive_root", lambda: tmp_path / "archive")
+    monkeypatch.setenv("NFS_MOUNT_PATH", str(tmp_path))
+    monkeypatch.setenv("WORKSPACE_ARCHIVE_FREE_MARGIN_BYTES", "0")
+    monkeypatch.setenv("WORKSPACE_ARCHIVE_FREE_MARGIN_RATIO", "0")
+    monkeypatch.setattr(os, "chown", lambda *_args, **_kwargs: None)
+    paths = []
+    for number in students:
+        assignment = tmp_path / "workspace" / f"os-1-{number}" / "assignment-7"
+        assignment.mkdir(parents=True)
+        (assignment / "answer.py").write_text(number, encoding="utf-8")
+        paths.append(assignment)
+    return paths
+
+
+# ------------------------------------------------------------------ copy engine
+
+def test_copy_tree_replaces_virtualenv_with_package_list(tmp_path):
+    source = tmp_path / "src"
+    (source / "pkg").mkdir(parents=True)
+    (source / "pkg" / "main.py").write_text("print(1)", encoding="utf-8")
+    (source / "link").symlink_to("pkg/main.py")
+    make_venv(source / ".venv")
+
+    report = workspace_copy.copy_tree(source, tmp_path / "dst")
+
+    destination = tmp_path / "dst"
+    assert (destination / "pkg" / "main.py").read_text(encoding="utf-8") == "print(1)"
+    assert os.readlink(destination / "link") == "pkg/main.py"
+    assert not (destination / ".venv").exists()
+    requirements = (destination / ".venv.requirements.txt").read_text(encoding="utf-8")
+    assert "requests==2.32.3" in requirements and "numpy==2.1.0" in requirements
+    manifest = json.loads((destination / workspace_copy.ARCHIVE_MANIFEST).read_text(encoding="utf-8"))
+    assert manifest["excluded_virtualenvs"][0]["path"] == ".venv"
+    assert report.files == 1 and not report.partial
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read any file")
+def test_unreadable_file_is_listed_instead_of_failing_the_copy(tmp_path):
+    source = tmp_path / "src"
+    source.mkdir()
+    (source / "ok.txt").write_text("ok", encoding="utf-8")
+    secret = source / "locked.txt"
+    secret.write_text("x", encoding="utf-8")
+    secret.chmod(0)
+    try:
+        report = workspace_copy.copy_tree(source, tmp_path / "dst")
+    finally:
+        secret.chmod(0o600)
+
+    assert (tmp_path / "dst" / "ok.txt").exists()
+    assert report.partial and report.failed[0]["path"] == "locked.txt"
+    manifest = json.loads((tmp_path / "dst" / workspace_copy.ARCHIVE_MANIFEST).read_text(encoding="utf-8"))
+    assert manifest["failed_files"][0]["path"] == "locked.txt" and manifest["partial"] is True
+
+
+def test_capacity_check_refuses_copies_that_would_fill_the_volume(tmp_path, monkeypatch):
+    monkeypatch.setenv("WORKSPACE_ARCHIVE_FREE_MARGIN_BYTES", str(1 << 60))
+    with pytest.raises(workspace_copy.StorageFailure) as error:
+        workspace_copy.ensure_capacity(tmp_path, 10, 1)
+    assert error.value.code == "insufficient_space"
+
+
+def test_storage_errno_aborts_instead_of_being_recorded(tmp_path, monkeypatch):
+    source = tmp_path / "src"
+    source.mkdir()
+    (source / "a.txt").write_text("a", encoding="utf-8")
+
+    def full_disk(*_args, **_kwargs):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(workspace_copy.shutil, "copy2", full_disk)
+    with pytest.raises(workspace_copy.StorageFailure) as error:
+        workspace_copy.copy_tree(source, tmp_path / "dst")
+    assert error.value.code == "no_space"
+
+
+# ------------------------------------------------------------------ batch isolation
+
+def test_one_failing_student_does_not_block_the_others(generator, monkeypatch, tmp_path):
+    course(generator, monkeypatch, tmp_path)
+    calls = []
+
+    def worker(student_dir):
+        calls.append(student_dir.name)
+        if student_dir.name.endswith("20260001"):
+            raise PermissionError(13, "Permission denied")
+        return {"moved": 1}
+
+    key = "00000000-0000-0000-0000-000000000101"
+    with pytest.raises(generator.WorkspaceStudentsFailed) as first:
+        generator.process_workspace_batch("jcode-os-1", key, "test-isolation", "fp", worker, bounded=False)
+    assert first.value.count == 1 and "Permission" in first.value.reason
+    state, _ = generator.operation_state_paths(key)
+    ledger = json.loads(state.read_text(encoding="utf-8"))
+    assert sorted(ledger["processed"]) == ["os-1-20260002", "os-1-20260003"]
+    assert list(ledger["failed"]) == ["os-1-20260001"]
+
+    with pytest.raises(generator.WorkspaceStudentsFailed):
+        generator.process_workspace_batch("jcode-os-1", key, "test-isolation", "fp", worker, bounded=False)
+    # the failing student is retried; finished students are not copied again
+    assert calls.count("os-1-20260002") == 1 and calls.count("os-1-20260001") == 2
+
+
+def test_failed_students_go_last_on_retry(generator, monkeypatch, tmp_path):
+    course(generator, monkeypatch, tmp_path)
+    monkeypatch.setenv("WORKSPACE_OPERATION_BATCH_SIZE", "1")
+    order = []
+    broken = {"os-1-20260001"}
+
+    def worker(student_dir):
+        order.append(student_dir.name)
+        if student_dir.name in broken:
+            raise RuntimeError("broken")
+        return {"moved": 1}
+
+    key = "00000000-0000-0000-0000-000000000102"
+    generator.process_workspace_batch("jcode-os-1", key, "test-order", "fp", worker)
+    generator.process_workspace_batch("jcode-os-1", key, "test-order", "fp", worker)
+    assert order == ["os-1-20260001", "os-1-20260002"]
+
+
+def test_storage_failure_stops_the_whole_run(generator, monkeypatch, tmp_path):
+    course(generator, monkeypatch, tmp_path)
+    calls = []
+
+    def worker(student_dir):
+        calls.append(student_dir.name)
+        raise workspace_copy.StorageFailure("no_space", "archive")
+
+    with pytest.raises(workspace_copy.StorageFailure):
+        generator.process_workspace_batch(
+            "jcode-os-1", "00000000-0000-0000-0000-000000000103", "test-storage", "fp", worker, bounded=False
+        )
+    assert len(calls) == 1
+
+
+def test_repeated_failures_stop_the_run(generator, monkeypatch, tmp_path):
+    course(generator, monkeypatch, tmp_path, students=[f"2026000{i}" for i in range(1, 8)])
+    monkeypatch.setenv("WORKSPACE_MAX_CONSECUTIVE_FAILURES", "3")
+
+    def worker(_student_dir):
+        raise RuntimeError("same failure")
+
+    with pytest.raises(workspace_copy.StorageFailure) as error:
+        generator.process_workspace_batch(
+            "jcode-os-1", "00000000-0000-0000-0000-000000000104", "test-repeat", "fp", worker, bounded=False
+        )
+    assert error.value.code == "repeated_student_failures"
+
+
+def test_finalize_job_copies_without_virtualenv(generator, monkeypatch, tmp_path):
+    assignments = course(generator, monkeypatch, tmp_path, students=("20260001",))
+    make_venv(assignments[0] / ".venv")
+    spec = {
+        "operation": "finalize-assignment",
+        "operation_key": "00000000-0000-0000-0000-000000000105",
+        "fingerprint": "fp",
+        "namespace": "jcode-os-1",
+        "request": {
+            "course_id": 1, "namespace": "jcode-os-1", "workspace_key": "assignment-7",
+            "finalization_generation": 1, "retention_days": 90,
+        },
+    }
+    progress = generator.WorkspaceProgress()
+    result = generator.run_workspace_operation(spec, progress, lambda: False)
+
+    final = tmp_path / "archive" / "final" / "os-1" / "assignment-7" / "1" / "os-1-20260001"
+    assert result["completed"] is True and result["moved"] == 1
+    assert (final / "answer.py").read_text(encoding="utf-8") == "20260001"
+    assert not (final / ".venv").exists() and (final / ".venv.requirements.txt").exists()
+    assert (assignments[0] / ".venv" / "pyvenv.cfg").exists()  # the live workspace keeps it
+    assert progress.files >= 1 and progress.students == 1
+    assert not list((final.parent).glob(".*partial*"))
+
+
+def test_lost_lease_never_publishes_a_copy(generator, tmp_path):
+    source = tmp_path / "src"
+    source.mkdir()
+    (source / "a.txt").write_text("a", encoding="utf-8")
+    destination = tmp_path / "archive" / "dst"
+
+    def fence():
+        raise workspace_copy.StorageFailure("lease_lost", "test")
+
+    token = workspace_copy.FENCE.set(fence)
+    try:
+        with pytest.raises(workspace_copy.StorageFailure):
+            generator.copy_directory_immutable(source, destination, {"k": 1})
+    finally:
+        workspace_copy.FENCE.reset(token)
+    assert not destination.exists()
+    assert not list(destination.parent.glob(".*partial*"))
+
+
+def test_stalled_copy_stops_renewing_its_lock(generator, monkeypatch, tmp_path):
+    lock = tmp_path / "op.lock"
+    owner = generator.try_acquire_directory_lock(lock, 3)
+    old = time.time() - 100
+    os.utime(lock, (old, old))
+    progress = generator.WorkspaceProgress()
+    progress.last_progress -= 10_000
+    monkeypatch.setattr(generator, "workspace_stall_seconds", lambda: 60)
+    with generator.keep_directory_lock_alive(lock, 3, owner, progress):
+        time.sleep(2.5)
+        assert lock.stat().st_mtime < time.time() - 50
+    progress = generator.WorkspaceProgress()
+    owner = generator.try_acquire_directory_lock(lock, 3)
+    os.utime(lock, (old, old))
+    with generator.keep_directory_lock_alive(lock, 3, owner, progress):
+        time.sleep(2.5)
+        assert lock.stat().st_mtime > time.time() - 5
+
+
+# ------------------------------------------------------------------ Job spec and API
+
+GENERATOR_POD = {
+    "spec": {
+        "serviceAccountName": "jcode-workspace-v2",
+        "securityContext": {"fsGroup": 1000},
+        "imagePullSecrets": [{"name": "pull"}],
+        "volumes": [
+            {"name": "workspace-storage", "persistentVolumeClaim": {"claimName": "jcode-vol-pvc"}},
+            {"name": "kube-api-access", "projected": {"sources": []}},
+        ],
+        "containers": [{
+            "name": "jcode-generator",
+            "image": "harbor.example/jcode-generator@sha256:abc",
+            "envFrom": [{"configMapRef": {"name": "cm"}}, {"secretRef": {"name": "secret"}}],
+            "env": [
+                {"name": "NFS_MOUNT_PATH", "value": "/nfs-data"},
+                {"name": "GENERATOR_SERVICE_SECRET", "valueFrom": {"secretKeyRef": {"name": "s", "key": "k"}}},
+            ],
+            "volumeMounts": [
+                {"name": "workspace-storage", "mountPath": "/nfs-data"},
+                {"name": "kube-api-access", "mountPath": "/var/run/secrets/kubernetes.io/serviceaccount"},
+            ],
+            "securityContext": {"runAsUser": 1000},
+        }],
+    }
+}
+
+
+def test_job_spec_is_suspended_and_carries_no_credentials(monkeypatch):
+    monkeypatch.setattr(workspace_jobs, "_own_pod", lambda: GENERATOR_POD)
+    job = workspace_jobs.build_job("finalize-assignment", "00000000-0000-0000-0000-000000000201", "fp",
+                                   "jcode-os-1", {"course_id": 1})
+    pod = job["spec"]["template"]["spec"]
+    container = pod["containers"][0]
+    assert job["spec"]["suspend"] is True
+    assert job["metadata"]["labels"]["jcode.io/priority"] == "normal"
+    assert job["metadata"]["labels"]["kueue.x-k8s.io/queue-name"] == "workspace-jobs"
+    assert pod["automountServiceAccountToken"] is False
+    assert [volume["name"] for volume in pod["volumes"]] == ["workspace-storage"]
+    assert [mount["name"] for mount in container["volumeMounts"]] == ["workspace-storage"]
+    assert all("secretRef" not in item for item in container["envFrom"])
+    names = [item["name"] for item in container["env"]]
+    assert "GENERATOR_SERVICE_SECRET" not in names and "WORKSPACE_JOB_SPEC" in names
+    assert container["image"] == "harbor.example/jcode-generator@sha256:abc"
+    assert container["command"] == ["python", "-m", "workspace_jobs", "run"]
+    rules = job["spec"]["podFailurePolicy"]["rules"]
+    assert rules[0]["action"] == "Ignore" and rules[1]["onExitCodes"]["values"] == [2, 3, 5]
+    assert json.loads(next(e["value"] for e in container["env"] if e["name"] == "WORKSPACE_JOB_SPEC"))["namespace"] == "jcode-os-1"
+
+
+def fake_job(name, state="queued", priority="normal", created=0, fingerprint="fp"):
+    conditions = []
+    if state in ("succeeded", "failed"):
+        conditions.append(SimpleNamespace(type="Complete" if state == "succeeded" else "Failed",
+                                          status="True", reason="BackoffLimitExceeded"))
+    return SimpleNamespace(
+        metadata=SimpleNamespace(
+            name=name, labels={"jcode.io/priority": priority, "jcode.io/operation": "finalize-assignment"},
+            annotations={"jcode.io/fingerprint": fingerprint}, resource_version="1",
+            creation_timestamp=datetime.datetime.fromtimestamp(1_700_000_000 + created, datetime.timezone.utc),
+            deletion_timestamp=None,
+        ),
+        spec=SimpleNamespace(suspend=state == "queued"),
+        status=SimpleNamespace(conditions=conditions),
+    )
+
+
+class FakeBatch:
+    def __init__(self, jobs=()):
+        self.jobs = {job.metadata.name: job for job in jobs}
+        self.created, self.deleted, self.patched = [], [], []
+
+    def read_namespaced_job(self, name, namespace):
+        if name not in self.jobs:
+            raise workspace_jobs.ApiException(status=404)
+        return self.jobs[name]
+
+    def create_namespaced_job(self, namespace, body):
+        self.created.append(body)
+        self.jobs[body["metadata"]["name"]] = fake_job(body["metadata"]["name"])
+
+    def delete_namespaced_job(self, name, namespace, propagation_policy=None):
+        self.deleted.append(name)
+        self.jobs.pop(name, None)
+
+    def list_namespaced_job(self, namespace, label_selector=None):
+        return SimpleNamespace(items=list(self.jobs.values()))
+
+    def patch_namespaced_job(self, name, namespace, body):
+        self.patched.append(name)
+        self.jobs[name].spec.suspend = body["spec"]["suspend"]
+
+
+def test_submit_creates_once_then_reports_queue_and_result(monkeypatch, tmp_path):
+    monkeypatch.setenv("NFS_MOUNT_PATH", str(tmp_path))
+    monkeypatch.setattr(workspace_jobs, "_own_pod", lambda: GENERATOR_POD)
+    batch = FakeBatch([fake_job("wsjob-other", priority="high", created=-10)])
+    monkeypatch.setattr(workspace_jobs.client, "BatchV1Api", lambda: batch)
+    key = "00000000-0000-0000-0000-000000000202"
+    prepared = []
+
+    first = workspace_jobs.submit_or_poll("finalize-assignment", key, "fp", "jcode-os-1", {}, lambda: prepared.append(1))
+    second = workspace_jobs.submit_or_poll("finalize-assignment", key, "fp", "jcode-os-1", {}, lambda: prepared.append(1))
+    assert first["completed"] is False and first["retry_after_seconds"] == 30
+    assert second["queue_position"] == 2  # behind the high-priority restore
+    assert prepared == [1] and len(batch.created) == 1
+
+    name = workspace_jobs.job_name(key)
+    batch.jobs[name] = fake_job(name, state="succeeded")
+    workspace_jobs.write_result(key, "finalize-assignment", "fp", {"processed": 3, "total": 3, "moved": 3})
+    done = workspace_jobs.submit_or_poll("finalize-assignment", key, "fp", "jcode-os-1", {}, lambda: None)
+    assert done == {"processed": 3, "total": 3, "moved": 3, "completed": True}
+
+    # after the Job's TTL the stored result still answers
+    batch.jobs.pop(name)
+    again = workspace_jobs.submit_or_poll("finalize-assignment", key, "fp", "jcode-os-1", {}, lambda: None)
+    assert again["completed"] is True and len(batch.created) == 1
+
+
+def test_failed_job_is_removed_and_reported(monkeypatch, tmp_path):
+    monkeypatch.setenv("NFS_MOUNT_PATH", str(tmp_path))
+    key = "00000000-0000-0000-0000-000000000203"
+    name = workspace_jobs.job_name(key)
+    batch = FakeBatch([fake_job(name, state="failed")])
+    monkeypatch.setattr(workspace_jobs.client, "BatchV1Api", lambda: batch)
+    monkeypatch.setattr(workspace_jobs, "termination_details",
+                        lambda _api, _name: {"status": 507, "reason": "storage:insufficient_space:"})
+    monkeypatch.setattr(workspace_jobs.client, "CoreV1Api", lambda: None)
+    from fastapi import HTTPException
+
+    with pytest.raises(HTTPException) as error:
+        workspace_jobs.submit_or_poll("finalize-assignment", key, "fp", "jcode-os-1", {}, lambda: None)
+    assert error.value.status_code == 507
+    assert batch.deleted == [name]
+
+
+def test_reused_key_with_other_request_is_rejected(monkeypatch, tmp_path):
+    monkeypatch.setenv("NFS_MOUNT_PATH", str(tmp_path))
+    key = "00000000-0000-0000-0000-000000000204"
+    batch = FakeBatch([fake_job(workspace_jobs.job_name(key), fingerprint="other")])
+    monkeypatch.setattr(workspace_jobs.client, "BatchV1Api", lambda: batch)
+    from fastapi import HTTPException
+
+    with pytest.raises(HTTPException) as error:
+        workspace_jobs.submit_or_poll("finalize-assignment", key, "fp", "jcode-os-1", {}, lambda: None)
+    assert error.value.status_code == 409
+
+
+# ------------------------------------------------------------------ dispatcher
+
+class FakeLease:
+    def __init__(self):
+        self.lease = None
+
+    def read_namespaced_lease(self, name, namespace):
+        if self.lease is None:
+            raise workspace_jobs.ApiException(status=404)
+        return self.lease
+
+    def create_namespaced_lease(self, namespace, body):
+        self.lease = body
+
+    def replace_namespaced_lease(self, name, namespace, body):
+        self.lease = body
+
+
+def make_dispatcher(monkeypatch, batch):
+    monkeypatch.setattr(workspace_jobs.client, "BatchV1Api", lambda: batch)
+    monkeypatch.setattr(workspace_jobs.client, "CoordinationV1Api", FakeLease)
+    return workspace_jobs.Dispatcher()
+
+
+def test_dispatcher_admits_by_priority_then_age_within_slots(monkeypatch):
+    batch = FakeBatch([
+        fake_job("wsjob-archive", priority="low", created=0),
+        fake_job("wsjob-final-new", priority="normal", created=20),
+        fake_job("wsjob-final-old", priority="normal", created=10),
+        fake_job("wsjob-restore", priority="high", created=30),
+    ])
+    dispatcher = make_dispatcher(monkeypatch, batch)
+    dispatcher.tick()
+    assert batch.patched == ["wsjob-restore"]
+    dispatcher.tick()  # the slot is taken
+    assert batch.patched == ["wsjob-restore"]
+    batch.jobs["wsjob-restore"] = fake_job("wsjob-restore", state="succeeded")
+    dispatcher.tick()
+    assert batch.patched == ["wsjob-restore", "wsjob-final-old"]
+    assert dispatcher.snapshot["queued"] == {("finalize-assignment", "normal"): 1, ("finalize-assignment", "low"): 1}
+
+
+def test_dispatcher_without_lease_only_observes(monkeypatch):
+    batch = FakeBatch([fake_job("wsjob-a")])
+    dispatcher = make_dispatcher(monkeypatch, batch)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    dispatcher.coordination.lease = SimpleNamespace(spec=SimpleNamespace(
+        holder_identity="other", renew_time=now, lease_duration_seconds=30, acquire_time=now))
+    dispatcher.tick()
+    assert batch.patched == [] and dispatcher.snapshot["leader"] == 0

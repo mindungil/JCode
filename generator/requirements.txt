@@ -7,3 +7,8 @@ python-dotenv==1.2.1
 prometheus_client==0.26.0
 prometheus_fastapi_instrumentator==7.1.0
 PyMySQL==1.2.0
+# OpenTelemetry: the last releases that support Python 3.9 (1.42+/0.63+ need 3.10).
+opentelemetry-api==1.41.1
+opentelemetry-sdk==1.41.1
+opentelemetry-exporter-otlp-proto-http==1.41.1
+opentelemetry-instrumentation-fastapi==0.62b1
