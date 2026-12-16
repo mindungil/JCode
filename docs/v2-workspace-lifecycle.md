@@ -149,8 +149,8 @@ GitHub에는 상태 모델, API 계약, migration, Generator 파일 처리, Depl
 마감 시 과제 폴더의 세대별 불변 사본을 final archive에 만든 뒤 학생 Pod의 마운트를
 제거해 기존 IDE의 쓰기를 차단합니다. 실제 Workspace 경로는 남아 있어도 선택적 subPath
 마운트 밖이므로 학생에게 보이거나 접근되지 않습니다. 재개방은 final archive가 확인된
-과제만 다시 마운트합니다. 삭제와 탈퇴 보관본에는 보관 만료 정보가 기록되고 CronJob이
-만료된 경로만 정리합니다.
+과제만 다시 마운트합니다. 최종본, 과제 보관본, 탈퇴 보관본은 기한 없이 보존합니다.
+보관본의 `.retention.json`에 남는 `retention_days`는 기록용이며, 이를 근거로 지우는 작업은 없습니다.
 
 ## 배포 확인
 
