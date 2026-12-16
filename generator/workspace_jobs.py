@@ -495,6 +495,13 @@ class Dispatcher:
         self.run_time = meter.create_histogram(
             "jcode.workspace.job.duration", unit="s", description="Run time of finished jobs") if meter else None
         if meter:
+            # Start every counter at 0: Prometheus cannot see the first increment of a series
+            # that appears with value 1, and these counters only move a few times a day.
+            for operation in OPERATION_PRIORITY:
+                self.admissions.add(0, {"operation": operation})
+                self.finished.add(0, {"operation": operation, "result": "succeeded"})
+                for reason in ("PodFailurePolicy", "BackoffLimitExceeded", "DeadlineExceeded"):
+                    self.finished.add(0, {"operation": operation, "result": "failed", "reason": reason})
             meter.create_observable_gauge(
                 "jcode.workspace.queue.jobs", callbacks=[self._observe_jobs], unit="{job}",
                 description="Workspace jobs by state")
