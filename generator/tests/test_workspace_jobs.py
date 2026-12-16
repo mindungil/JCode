@@ -2,6 +2,7 @@ import datetime
 import json
 import os
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -12,6 +13,10 @@ import workspace_jobs
 
 def make_venv(root, packages=("requests-2.32.3", "numpy-2.1.0")):
     (root / "bin").mkdir(parents=True)
+    (root / "bin" / "activate").write_text("# activate", encoding="utf-8")
+    (root / "bin" / "python").symlink_to("/usr/bin/python3")
+    (root / "include").mkdir()
+    (root / "lib64").symlink_to("lib")
     (root / "pyvenv.cfg").write_text("home = /usr/bin\nversion_info = 3.13.5\n", encoding="utf-8")
     site = root / "lib" / "python3.13" / "site-packages"
     site.mkdir(parents=True)
@@ -52,7 +57,7 @@ def test_copy_tree_replaces_virtualenv_with_package_list(tmp_path):
     destination = tmp_path / "dst"
     assert (destination / "pkg" / "main.py").read_text(encoding="utf-8") == "print(1)"
     assert os.readlink(destination / "link") == "pkg/main.py"
-    assert not (destination / ".venv").exists()
+    assert sorted(os.listdir(destination / ".venv")) == []
     requirements = (destination / ".venv.requirements.txt").read_text(encoding="utf-8")
     assert "requests==2.32.3" in requirements and "numpy==2.1.0" in requirements
     manifest = json.loads((destination / workspace_copy.ARCHIVE_MANIFEST).read_text(encoding="utf-8"))
@@ -193,7 +198,7 @@ def test_finalize_job_copies_without_virtualenv(generator, monkeypatch, tmp_path
     final = tmp_path / "archive" / "final" / "os-1" / "assignment-7" / "1" / "os-1-20260001"
     assert result["completed"] is True and result["moved"] == 1
     assert (final / "answer.py").read_text(encoding="utf-8") == "20260001"
-    assert not (final / ".venv").exists() and (final / ".venv.requirements.txt").exists()
+    assert not (final / ".venv" / "lib").exists() and (final / ".venv.requirements.txt").exists()
     assert (assignments[0] / ".venv" / "pyvenv.cfg").exists()  # the live workspace keeps it
     assert progress.files >= 1 and progress.students == 1
     assert not list((final.parent).glob(".*partial*"))
@@ -451,3 +456,306 @@ def test_dispatcher_counts_each_finished_job_once_and_not_after_restart(monkeypa
     dispatcher.tick()
     dispatcher.tick()
     assert counted == [{"operation": "finalize-assignment", "result": "failed", "reason": "BackoffLimitExceeded"}]
+
+
+# ------------------------------------------------------------------ review regressions (12-16)
+
+def make_student_venv_project(root):
+    """A student who ran ``python -m venv myproject`` and kept their code inside it."""
+    make_venv(root)
+    (root / "main.py").write_text("print('mine')", encoding="utf-8")
+    (root / "data").mkdir()
+    (root / "data" / "input.txt").write_text("42", encoding="utf-8")
+    (root / "lib" / "python3.13" / "site-packages" / "big.so").write_bytes(b"\0" * 10)
+
+
+def test_student_files_inside_a_virtualenv_are_copied(tmp_path):
+    source = tmp_path / "src"
+    make_student_venv_project(source / "myproject")
+
+    report = workspace_copy.copy_tree(source, tmp_path / "dst")
+
+    copied = tmp_path / "dst" / "myproject"
+    assert (copied / "main.py").read_text(encoding="utf-8") == "print('mine')"
+    assert (copied / "data" / "input.txt").read_text(encoding="utf-8") == "42"
+    for managed in ("bin", "lib", "lib64", "include", "pyvenv.cfg"):
+        assert not os.path.lexists(copied / managed), managed
+    assert (tmp_path / "dst" / "myproject.requirements.txt").exists()
+    assert report.files == 2
+    assert workspace_copy.is_complete_copy(source, tmp_path / "dst")
+
+
+def test_virtualenv_at_the_copy_root_keeps_student_files(tmp_path):
+    make_student_venv_project(tmp_path / "src")
+    workspace_copy.copy_tree(tmp_path / "src", tmp_path / "dst")
+    assert (tmp_path / "dst" / "main.py").exists()
+    assert not (tmp_path / "dst" / "lib").exists()
+    note = (tmp_path / "dst" / workspace_copy.ROOT_VENV_NOTE).read_text(encoding="utf-8")
+    assert "requests==2.32.3" in note
+
+
+def test_user_directories_named_like_venv_parts_are_kept(tmp_path):
+    source = tmp_path / "src" / "proj"
+    (source / "bin").mkdir(parents=True)
+    (source / "bin" / "tool.sh").write_text("echo", encoding="utf-8")  # no activate script
+    (source / "lib").mkdir()
+    (source / "lib" / "mylib.c").write_text("int x;", encoding="utf-8")  # not python* only
+    (source / "pyvenv.cfg").write_text("version = 3.12\n", encoding="utf-8")
+    workspace_copy.copy_tree(tmp_path / "src", tmp_path / "dst")
+    assert (tmp_path / "dst" / "proj" / "bin" / "tool.sh").exists()
+    assert (tmp_path / "dst" / "proj" / "lib" / "mylib.c").exists()
+
+
+def test_same_volume_move_prunes_only_virtualenv_tooling(generator, tmp_path):
+    source = tmp_path / "workspace" / "s1" / "assignment-1"
+    make_student_venv_project(source / "myproject")
+    destination = tmp_path / "archive" / "s1" / "assignment-1"
+    generator.move_directory_safely(source, destination, {"k": 1})
+    assert not source.exists()
+    assert (destination / "myproject" / "main.py").exists()
+    assert not (destination / "myproject" / "lib").exists()
+    assert json.loads((destination / ".retention.json").read_text(encoding="utf-8")) == {"k": 1}
+
+
+def _force_cross_volume(monkeypatch, generator, source):
+    real_rename = Path.rename
+
+    def rename(self, target):
+        if self == source and Path(target).parent != source.parent:
+            raise OSError(18, "Invalid cross-device link")
+        return real_rename(self, target)
+
+    monkeypatch.setattr(Path, "rename", rename)
+
+
+def test_cross_volume_move_keeps_student_files_and_removes_source(generator, monkeypatch, tmp_path):
+    source = tmp_path / "workspace" / "s1" / "assignment-1"
+    make_student_venv_project(source / "myproject")
+    (source / "answer.py").write_text("x", encoding="utf-8")
+    destination = tmp_path / "archive" / "s1" / "assignment-1"
+    _force_cross_volume(monkeypatch, generator, source)
+    monkeypatch.setenv("WORKSPACE_ARCHIVE_FREE_MARGIN_BYTES", "0")
+    monkeypatch.setenv("WORKSPACE_ARCHIVE_FREE_MARGIN_RATIO", "0")
+
+    generator.move_directory_safely(source, destination, {"k": 1})
+
+    assert not source.exists()
+    assert (destination / "myproject" / "main.py").read_text(encoding="utf-8") == "print('mine')"
+    assert (destination / "myproject" / "data" / "input.txt").exists()
+    assert (destination / "answer.py").exists()
+    assert not list(source.parent.iterdir())  # no hidden leftover either
+
+
+def test_move_interrupted_after_publish_is_finished_on_retry(generator, monkeypatch, tmp_path):
+    source = tmp_path / "workspace" / "s1" / "assignment-1"
+    source.mkdir(parents=True)
+    (source / "answer.py").write_text("x", encoding="utf-8")
+    destination = tmp_path / "archive" / "s1" / "assignment-1"
+    destination.parent.mkdir(parents=True)
+    workspace_copy.copy_tree(source, destination)  # published; the source removal never ran
+
+    generator.move_directory_safely(source, destination, {"k": 1})
+    assert not source.exists() and (destination / "answer.py").exists()
+
+
+def test_move_refuses_when_both_exist_and_the_archive_is_not_a_copy(generator, tmp_path):
+    source = tmp_path / "workspace" / "s1" / "assignment-1"
+    source.mkdir(parents=True)
+    (source / "answer.py").write_text("new work", encoding="utf-8")
+    destination = tmp_path / "archive" / "s1" / "assignment-1"
+    destination.mkdir(parents=True)
+    (destination / "answer.py").write_text("old", encoding="utf-8")
+
+    with pytest.raises(generator.HTTPException) as error:
+        generator.move_directory_safely(source, destination, {"k": 1})
+    assert error.value.status_code == 409
+    assert (source / "answer.py").read_text(encoding="utf-8") == "new work"
+
+
+def test_archive_retry_after_interrupted_source_removal_completes(generator, monkeypatch, tmp_path):
+    assignments = course(generator, monkeypatch, tmp_path, students=("20260001",))
+    student_dir = assignments[0].parent
+    request = generator.AssignmentArchiveRequest(
+        course_id=1, namespace="jcode-os-1", workspace_key="assignment-7", retention_days=90)
+    archive = generator.archive_assignment_worker(request, "jcode-os-1", "0" * 36)
+    # State left by a pod killed while deleting the renamed-away source.
+    destination = tmp_path / "archive" / "os-1" / student_dir.name / "assignment-7"
+    destination.parent.mkdir(parents=True)
+    workspace_copy.copy_tree(assignments[0], destination)
+    leftover = student_dir / ".assignment-7.moved-abc"
+    assignments[0].rename(leftover)
+
+    assert archive(student_dir) == {"archived": 0}
+    assert not leftover.exists() and destination.exists()
+
+
+def test_restore_never_publishes_a_partial_workspace(generator, monkeypatch, tmp_path):
+    source = tmp_path / "archive" / "final" / "x"
+    source.mkdir(parents=True)
+    (source / "a.txt").write_text("a", encoding="utf-8")
+    destination = tmp_path / "workspace" / "s1" / "assignment-1"
+    destination.parent.mkdir(parents=True)
+    monkeypatch.setattr(os, "chown", lambda *_args, **_kwargs: None)
+    monkeypatch.setenv("WORKSPACE_ARCHIVE_FREE_MARGIN_BYTES", "0")
+    monkeypatch.setenv("WORKSPACE_ARCHIVE_FREE_MARGIN_RATIO", "0")
+
+    def unreadable(*_args, **_kwargs):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(workspace_copy.shutil, "copy2", unreadable)
+    with pytest.raises(generator.HTTPException) as error:
+        generator.restore_directory_from_archive(source, destination)
+    assert error.value.status_code == 409
+    assert not destination.exists()
+    assert not list(destination.parent.iterdir())
+
+
+def test_bounded_batch_retries_every_failed_student_and_then_fails(generator, monkeypatch, tmp_path):
+    course(generator, monkeypatch, tmp_path)
+    monkeypatch.setenv("WORKSPACE_OPERATION_BATCH_SECONDS", "1")
+    calls = []
+
+    def worker(student_dir):
+        calls.append(student_dir.name)
+        if not student_dir.name.endswith("20260003"):
+            time.sleep(1.1)  # slower than one bounded batch
+            raise RuntimeError("broken")
+        return {"moved": 1}
+
+    key = "00000000-0000-0000-0000-000000000201"
+    outcomes = []
+    for _ in range(6):
+        try:
+            generator.process_workspace_batch("jcode-os-1", key, "test-rotate", "fp", worker)
+            outcomes.append("pending")
+        except generator.WorkspaceStudentsFailed:
+            outcomes.append("failed")
+    # both failing students get retried in turn, and every round without progress is reported
+    assert {"os-1-20260001", "os-1-20260002"} <= set(calls[2:])
+    assert outcomes[-3:] == ["failed", "failed", "failed"]
+
+
+def test_unwritable_identity_only_fails_that_student(generator, monkeypatch, tmp_path):
+    course(generator, monkeypatch, tmp_path)
+    real = generator.ensure_workspace_identity
+
+    def identity(student_dir):
+        if student_dir.name.endswith("20260002"):
+            raise PermissionError(13, "Permission denied")
+        return real(student_dir)
+
+    monkeypatch.setattr(generator, "ensure_workspace_identity", identity)
+    with pytest.raises(generator.WorkspaceStudentsFailed) as error:
+        generator.process_workspace_batch(
+            "jcode-os-1", "00000000-0000-0000-0000-000000000202", "test-identity", "fp",
+            lambda _d: {"moved": 1}, bounded=False)
+    assert error.value.count == 1
+    state, _ = generator.operation_state_paths("00000000-0000-0000-0000-000000000202")
+    assert len(json.loads(state.read_text(encoding="utf-8"))["processed"]) == 2
+
+
+def test_failure_reasons_carry_no_paths_or_student_numbers(generator):
+    error = PermissionError(13, "Permission denied", "/nfs-data/workspace/os-1-202612345/hw 1/a.c")
+    _status, reason = generator.describe_student_failure(error)
+    assert "202612345" not in reason and "/nfs-data" not in reason
+    assert generator.redact_reason("x: '/nfs-data/os-1-202612345/my name.c'") == "x: <path>"
+    assert generator.redact_reason("보관 경로: os-1-202612345") == "보관 경로: os-1-<id>"
+
+
+def _job_spec():
+    return {"operation": "finalize-assignment", "operation_key": "k" * 20, "fingerprint": "fp",
+            "namespace": "jcode-os-1", "request": {}}
+
+
+def test_job_maps_lease_loss_to_retry_and_strips_details(generator, monkeypatch):
+    def lost(*_args):
+        raise workspace_copy.StorageFailure("lease_lost", "lock")
+
+    monkeypatch.setattr(generator, "run_workspace_operation", lost)
+    code, status, reason, _ = workspace_jobs._execute(
+        generator, _job_spec(), generator.WorkspaceProgress(), workspace_jobs.threading.Event())
+    assert code == workspace_jobs.EXIT_INTERRUPTED and reason == "lease_lost"
+
+    def full(*_args):
+        raise workspace_copy.StorageFailure("no_space", "os-1-202612345/a.c")
+
+    monkeypatch.setattr(generator, "run_workspace_operation", full)
+    code, status, reason, _ = workspace_jobs._execute(
+        generator, _job_spec(), generator.WorkspaceProgress(), workspace_jobs.threading.Event())
+    assert code == workspace_jobs.EXIT_STORAGE and status == 507 and reason == "storage:no_space"
+
+    def crash(*_args):
+        raise OSError(5, "weird", "/nfs-data/workspace/os-1-202612345/x")
+
+    monkeypatch.setattr(generator, "run_workspace_operation", crash)
+    code, status, reason, _ = workspace_jobs._execute(
+        generator, _job_spec(), generator.WorkspaceProgress(), workspace_jobs.threading.Event())
+    assert code == workspace_jobs.EXIT_CRASH and "202612345" not in reason and "/nfs-data" not in reason
+
+
+def test_job_waits_for_a_busy_student_lock_instead_of_failing(generator, monkeypatch):
+    calls = []
+
+    def busy_then_done(*_args):
+        calls.append(1)
+        if len(calls) == 1:
+            raise generator.WorkspaceLockBusy()
+        return {"completed": True}
+
+    monkeypatch.setattr(generator, "run_workspace_operation", busy_then_done)
+    monkeypatch.setattr(workspace_jobs.time, "sleep", lambda _s: None)
+    code, _status, _reason, result = workspace_jobs._execute(
+        generator, _job_spec(), generator.WorkspaceProgress(), workspace_jobs.threading.Event())
+    assert code == workspace_jobs.EXIT_OK and len(calls) == 2
+
+    monkeypatch.setenv("WORKSPACE_JOB_LOCK_WAIT_SECONDS", "0")
+    monkeypatch.setattr(generator, "run_workspace_operation",
+                        lambda *_a: (_ for _ in ()).throw(generator.WorkspaceLockBusy()))
+    code, status, _reason, _ = workspace_jobs._execute(
+        generator, _job_spec(), generator.WorkspaceProgress(), workspace_jobs.threading.Event())
+    assert code == workspace_jobs.EXIT_BUSY and status == 409
+
+
+def test_large_files_and_deletes_report_liveness(tmp_path, monkeypatch):
+    monkeypatch.setattr(workspace_copy, "LARGE_FILE_BYTES", 1024)
+    monkeypatch.setattr(workspace_copy, "COPY_CHUNK_BYTES", 256)
+    monkeypatch.setattr(workspace_copy, "ACTIVITY_EVERY", 10)
+    source = tmp_path / "src"
+    source.mkdir()
+    payload = os.urandom(10_000)
+    (source / "big.bin").write_bytes(payload)
+    for index in range(30):
+        (source / f"f{index}").write_text("x", encoding="utf-8")
+    calls = []
+    token = workspace_copy.PROGRESS.set(lambda files, size: calls.append((files, size)))
+    try:
+        report = workspace_copy.copy_tree(source, tmp_path / "dst")
+        before = len(calls)
+        assert workspace_copy.remove_tree(tmp_path / "dst")
+    finally:
+        workspace_copy.PROGRESS.reset(token)
+    assert (tmp_path / "dst").exists() is False
+    assert report.bytes == 10_000 + 30
+    assert sum(size for _files, size in calls) == 10_000 + 30
+    assert sum(files for files, _size in calls) == 31
+    assert len([c for c in calls[:before] if c == (0, 2048)]) >= 1  # chunk progress mid-file
+    assert len(calls) > before  # deletion signalled liveness
+    copied = workspace_copy.copy_tree(source, tmp_path / "again")
+    assert (tmp_path / "again" / "big.bin").read_bytes() == payload and copied.files == 31
+
+
+def test_spans_never_keep_student_numbers():
+    import telemetry
+
+    class FakeSpan:
+        def __init__(self):
+            self.attributes = {"http.url": "http://g/api/jcode/status?deployment_name=jcode-a-1-202612345-9",
+                               "http.method": "GET", "http.status_code": 200}
+
+        def set_attribute(self, key, value):
+            self.attributes[key] = value
+
+    span = FakeSpan()
+    telemetry.redact_span_attributes(span)
+    assert "202612345" not in span.attributes["http.url"] and "<id>" in span.attributes["http.url"]
+    assert span.attributes["http.status_code"] == 200

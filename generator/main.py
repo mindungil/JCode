@@ -899,9 +899,16 @@ def student_workspace_lock(student_key: str, progress: Optional[WorkspaceProgres
     stale_seconds = int(os.getenv("WORKSPACE_STUDENT_LOCK_STALE_SECONDS", "300"))
     owner = try_acquire_directory_lock(lock, stale_seconds)
     if owner is None:
-        raise HTTPException(status_code=409, detail="학생 Workspace 작업이 이미 진행 중입니다.")
+        raise WorkspaceLockBusy()
     with keep_directory_lock_alive(lock, stale_seconds, owner, progress):
         yield make_lock_fence(lock, owner)
+
+
+class WorkspaceLockBusy(HTTPException):
+    """Another runner still holds a student's workspace lock (it may be a dead pod's fresh lock)."""
+
+    def __init__(self) -> None:
+        super().__init__(status_code=409, detail="학생 Workspace 작업이 이미 진행 중입니다.")
 
 
 class WorkspaceStudentsFailed(Exception):
@@ -931,6 +938,15 @@ async def students_failed_handler(_request, error: WorkspaceStudentsFailed):
     )
 
 
+_REDACT_PATH = re.compile(r"""'[^']*/[^']*'|"[^"]*/[^"]*"|(?:^|(?<=[\s(=:]))/\S*""")
+_REDACT_NUMBER = re.compile(r"[0-9]{6,}")
+
+
+def redact_reason(text: str, limit: int = 300) -> str:
+    """Strip file paths and student numbers from a failure reason before it leaves the process."""
+    return _REDACT_NUMBER.sub("<id>", _REDACT_PATH.sub("<path>", str(text)))[:limit]
+
+
 def describe_student_failure(error: Exception) -> tuple:
     """Status and reason for the ledger, logs and the Backend, without student numbers."""
     if isinstance(error, HTTPException):
@@ -939,7 +955,7 @@ def describe_student_failure(error: Exception) -> tuple:
         status_code, reason = 500, f"{type(error).__name__}: {error.strerror or error}"
     else:
         status_code, reason = 500, f"{type(error).__name__}: {error}"
-    return status_code, re.sub(r"[0-9]{6,}", "<id>", reason)[:300]
+    return status_code, redact_reason(reason)
 
 
 def operation_state_paths(operation_key: str) -> tuple:
@@ -1022,10 +1038,13 @@ def process_workspace_batch(
         operation_fence = make_lock_fence(lock_path, owner)
         deadline = time.monotonic() + batch_seconds
         handled = 0
+        succeeded = 0
         consecutive_failures = 0
         retried_failures = set()
 
         def save() -> None:
+            # A runner that lost the lease must not overwrite the new owner's ledger.
+            operation_fence()
             state.update(
                 processed=dict(sorted(processed.items())),
                 totals=totals,
@@ -1036,8 +1055,17 @@ def process_workspace_batch(
             )
             write_operation_state(state_path, state)
 
-        # Students that failed before go last, so one bad workspace never blocks the rest.
-        for student_dir in sorted(students, key=lambda item: (item.name in failed, item.name)):
+        def record_failure(name: str, status_code: int, reason: str) -> None:
+            failed[name] = {"reason": reason, "status": status_code, "at": time.time()}
+            retried_failures.add(name)
+
+        def order(item: Path) -> tuple:
+            # Students that failed before go last, least recently tried first, so one
+            # bad workspace never blocks the rest and every failed one gets its turn.
+            previous = failed.get(item.name)
+            return (previous is not None, float(previous.get("at", 0)) if previous else 0.0, item.name)
+
+        for student_dir in sorted(students, key=order):
             if handled >= batch_size or time.monotonic() >= deadline:
                 break
             if should_stop is not None and should_stop():
@@ -1051,12 +1079,7 @@ def process_workspace_batch(
                     )
                 except HTTPException as error:
                     # Another operation holds this student; retry it after the others.
-                    failed[student_dir.name] = {
-                        "reason": str(error.detail)[:300],
-                        "status": error.status_code,
-                        "at": int(time.time()),
-                    }
-                    retried_failures.add(student_dir.name)
+                    record_failure(student_dir.name, error.status_code, redact_reason(error.detail))
                     handled += 1
                     save()
                     continue
@@ -1065,7 +1088,21 @@ def process_workspace_batch(
                 # Path never recreates a withdrawn user's workspace metadata.
                 if not student_dir.is_dir() or student_dir.is_symlink():
                     continue
-                identity = ensure_workspace_identity(student_dir)
+                try:
+                    identity = ensure_workspace_identity(student_dir)
+                except OSError as error:
+                    if workspace_copy.storage_failure_code(error):
+                        save()
+                        raise StorageFailure(workspace_copy.storage_failure_code(error), "identity") from error
+                    record_failure(student_dir.name, *describe_student_failure(error))
+                    handled += 1
+                    save()
+                    continue
+                except HTTPException as error:
+                    record_failure(student_dir.name, *describe_student_failure(error))
+                    handled += 1
+                    save()
+                    continue
                 if processed.get(student_dir.name) == identity:
                     continue
                 tokens = (
@@ -1080,17 +1117,12 @@ def process_workspace_batch(
                     if bounded:
                         telemetry.record_operation(operation_name, "storage_failure",
                                                    time.monotonic() - started, "inline")
-                    logger.error("Workspace 작업 중단(저장소): operation=%s code=%s detail=%s",
-                                 operation_name, error.code, error.detail)
+                    logger.error("Workspace 작업 중단(저장소): operation=%s code=%s",
+                                 operation_name, error.code)
                     raise
                 except Exception as error:  # noqa: BLE001 - isolate one student's failure
                     status_code, reason = describe_student_failure(error)
-                    failed[student_dir.name] = {
-                        "reason": reason,
-                        "status": status_code,
-                        "at": int(time.time()),
-                    }
-                    retried_failures.add(student_dir.name)
+                    record_failure(student_dir.name, status_code, reason)
                     handled += 1
                     consecutive_failures += 1
                     save()
@@ -1119,6 +1151,7 @@ def process_workspace_batch(
                 totals[key] = totals.get(key, 0) + int(value)
             processed[student_dir.name] = identity
             handled += 1
+            succeeded += 1
             progress.student_done()
             save()
             telemetry.record_student(operation_name, "partial" if partial_files else "ok", reports,
@@ -1148,9 +1181,12 @@ def process_workspace_batch(
             response["partial_students"] = partial_count
         if failed:
             response["failed_students"] = len(failed)
-            # Only failed students are left and each was retried in this run:
-            # report an error so the Backend counts an attempt and backs off.
-            if remaining <= set(failed) and set(failed) <= retried_failures:
+            # Only failed students are left and either each was retried in this run,
+            # or this run retried some and none succeeded (a bounded batch that ran out
+            # of time): report an error so the Backend counts an attempt and backs off.
+            if remaining <= set(failed) and (
+                set(failed) <= retried_failures or (retried_failures and not succeeded)
+            ):
                 first = failed[sorted(failed)[0]]
                 if bounded:
                     telemetry.record_operation(operation_name, "students_failed",
@@ -1524,10 +1560,12 @@ def write_system_mutation_marker(
 
 
 def chown_tree(target: Path) -> None:
+    counter = [0]
     for current, directories, files in os.walk(target):
         os.chown(current, 1000, 1000, follow_symlinks=False)
         for name in directories + files:
             os.chown(os.path.join(current, name), 1000, 1000, follow_symlinks=False)
+            workspace_copy.report_activity(counter)
 
 
 def apply_starter_artifact(
@@ -1616,45 +1654,56 @@ def _prepare_archive_copy(source: Path, destination: Path, exclude_virtualenvs: 
 def move_directory_safely(source: Path, destination: Path, marker: Optional[dict] = None) -> None:
     """같은 파일시스템에서는 원자적으로, 다른 PVC 사이에서는 완료 경로를 분리해 이동합니다.
 
-    Virtualenvs are not archived: they are replaced by a package list. A move never
-    deletes the source while any of its files failed to copy.
+    Virtualenv tooling (interpreter, installed packages) is not archived; it is
+    replaced by a package list, while a student's own files are always kept. A move
+    never deletes the source while any of its files failed to copy, and the source
+    leaves its place in one rename, so an interrupted move is either not published
+    or only has a hidden leftover to clean up.
     """
     if source.is_symlink() or destination.is_symlink():
         raise HTTPException(status_code=409, detail="보관 경로에 symlink를 사용할 수 없습니다.")
     if not source.is_dir():
-        raise HTTPException(status_code=404, detail=f"이동할 경로가 없습니다: {source.name}")
+        raise HTTPException(status_code=404, detail="이동할 경로가 없습니다.")
     if destination.exists():
-        raise HTTPException(status_code=409, detail=f"원본과 대상 경로가 함께 존재합니다: {source.name}")
+        # Published by an earlier run that stopped before the source was taken away.
+        # Finish only when the archive provably holds every source file.
+        if not workspace_copy.is_complete_copy(source, destination):
+            raise HTTPException(status_code=409, detail="원본과 대상 경로가 함께 존재합니다.")
+        workspace_copy.check_fence()
+        workspace_copy.discard_moved_source(source)
+        _write_retention_marker(destination, marker)
+        return
     destination.parent.mkdir(parents=True, exist_ok=True)
     try:
         workspace_copy.check_fence()
         source.rename(destination)
-        workspace_copy.prune_virtualenvs(destination)
     except OSError as error:
         if error.errno != errno.EXDEV:
             raise
-        temporary = _prepare_archive_copy(source, destination)
-        try:
-            report = workspace_copy.copy_tree(source, temporary)
-            if report.failed:
-                raise HTTPException(
-                    status_code=409,
-                    detail=f"복사하지 못한 파일 {len(report.failed)}개가 있어 원본을 남겼습니다.",
-                )
-            if marker is not None:
-                (temporary / ".retention.json").write_text(
-                    json.dumps(marker, ensure_ascii=False), encoding="utf-8"
-                )
-            workspace_copy.check_fence()
-            os.replace(temporary, destination)
-            shutil.rmtree(source)
-        finally:
-            if temporary.exists():
-                shutil.rmtree(temporary, ignore_errors=True)
+    else:
+        _write_retention_marker(destination, marker)
+        workspace_copy.prune_virtualenvs(destination)
+        return
+    temporary = _prepare_archive_copy(source, destination)
+    try:
+        report = workspace_copy.copy_tree(source, temporary)
+        if report.failed:
+            raise HTTPException(
+                status_code=409,
+                detail=f"복사하지 못한 파일 {len(report.failed)}개가 있어 원본을 남겼습니다.",
+            )
+        _write_retention_marker(temporary, marker)
+        workspace_copy.check_fence()
+        os.replace(temporary, destination)
+    finally:
+        if temporary.exists():
+            workspace_copy.remove_tree(temporary)
+    workspace_copy.discard_moved_source(source)
+
+
+def _write_retention_marker(directory: Path, marker: Optional[dict]) -> None:
     if marker is not None:
-        (destination / ".retention.json").write_text(
-            json.dumps(marker, ensure_ascii=False), encoding="utf-8"
-        )
+        (directory / ".retention.json").write_text(json.dumps(marker, ensure_ascii=False), encoding="utf-8")
 
 
 def copy_directory_immutable(source: Path, destination: Path, marker: dict) -> bool:
@@ -1679,7 +1728,7 @@ def copy_directory_immutable(source: Path, destination: Path, marker: dict) -> b
         os.replace(temporary, destination)
     finally:
         if temporary.exists():
-            shutil.rmtree(temporary, ignore_errors=True)
+            workspace_copy.remove_tree(temporary)
     return True
 
 
@@ -1687,7 +1736,13 @@ def restore_directory_from_archive(source: Path, destination: Path) -> None:
     """Copy an archive back into a workspace; nothing appears there until the copy is whole."""
     temporary = _prepare_archive_copy(source, destination, exclude_virtualenvs=False)
     try:
-        workspace_copy.copy_tree(source, temporary, exclude_virtualenvs=False)
+        report = workspace_copy.copy_tree(source, temporary, exclude_virtualenvs=False)
+        if report.failed:
+            # Never hand a student a workspace with files silently missing.
+            raise HTTPException(
+                status_code=409,
+                detail=f"보관본에서 읽지 못한 파일 {len(report.failed)}개가 있어 복원하지 않았습니다.",
+            )
         (temporary / ".retention.json").unlink(missing_ok=True)
         (temporary / workspace_copy.ARCHIVE_MANIFEST).unlink(missing_ok=True)
         chown_tree(temporary)
@@ -1695,7 +1750,7 @@ def restore_directory_from_archive(source: Path, destination: Path) -> None:
         os.replace(temporary, destination)
     finally:
         if temporary.exists():
-            shutil.rmtree(temporary, ignore_errors=True)
+            workspace_copy.remove_tree(temporary)
 
 
 def get_smoke_workspace_paths(file_path: str, student_num: str) -> tuple[Path, Path]:
@@ -3802,18 +3857,23 @@ def archive_assignment_worker(
     class_div = namespace[len(COURSE_NAMESPACE_PREFIX):]
 
     def archive(student_dir: Path) -> dict[str, int]:
-        source = student_dir / workspace_key
+        workspace_source = student_dir / workspace_key
+        source = workspace_source
         final_source = resolve_below(
             archive_root, f"final/{class_div}/{student_dir.name}/{workspace_key}"
         )
-        if not source.exists() and final_source.exists():
-            source = final_source
         destination = resolve_below(archive_root, f"{class_div}/{student_dir.name}/{workspace_key}")
+        if not workspace_source.exists():
+            # Leftover of a move interrupted after its archive was published.
+            workspace_copy.remove_moved_leftovers(workspace_source)
+            if destination.exists():
+                remove_assignment_workspace_descriptor(student_dir, workspace_key)
+                return {"archived": 0}
+            if final_source.exists():
+                source = final_source
         if not source.exists():
             remove_assignment_workspace_descriptor(student_dir, workspace_key)
             return {"archived": 0}
-        if destination.exists():
-            raise HTTPException(status_code=409, detail=f"보관 경로가 이미 존재합니다: {student_dir.name}")
         write_system_mutation_marker(
             student_dir / workspace_key,
             "in_progress",
@@ -3830,6 +3890,7 @@ def archive_assignment_worker(
                     "workspace_key": workspace_key,
                     "retention_days": request.retention_days,
                     "archived_at": int(time.time()),
+                    "operation_key": idempotency_key,
                 },
             )
             archive_completed = True
@@ -4226,8 +4287,8 @@ def move_student_workspace_to_archive(
             and not child.is_symlink()
             and re.fullmatch(r"assignment-[1-9][0-9]*", child.name)
         ]
-        if source.exists() and destination.exists():
-            raise HTTPException(status_code=409, detail="학생 Workspace 원본과 보관본이 함께 존재합니다.")
+        if not source.exists():
+            workspace_copy.remove_moved_leftovers(source)
         if source.exists():
             for target in assignment_targets:
                 write_system_mutation_marker(

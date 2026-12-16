@@ -22,6 +22,7 @@ import socket
 import sys
 import threading
 import time
+import traceback
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
@@ -385,24 +386,35 @@ def _terminate(code: int, status: int, reason: str) -> None:
 def _execute(main, spec: dict, progress, stop_requested: threading.Event):
     """Run the operation; return (exit code, HTTP-like status, reason, result)."""
     deadline = time.monotonic() + int(os.getenv("WORKSPACE_JOB_LOCK_WAIT_SECONDS", "600"))
+    redact = main.redact_reason
     while True:
+        busy = False
         try:
             result = main.run_workspace_operation(spec, progress, stop_requested.is_set)
         except main.StorageFailure as error:
+            if error.code == "lease_lost":
+                # Another runner took over; let the Job retry instead of failing it.
+                return EXIT_INTERRUPTED, 503, "lease_lost", None
             status = 507 if error.code.startswith(("no_space", "insufficient")) else 503
-            return EXIT_STORAGE, status, f"storage:{error.code}:{error.detail}", None
+            return EXIT_STORAGE, status, f"storage:{error.code}", None
         except main.WorkspaceStudentsFailed as error:
-            return EXIT_STUDENTS, error.status_code, f"students_failed:{error.count}:{error.reason}", None
+            return EXIT_STUDENTS, error.status_code, redact(f"students_failed:{error.count}:{error.reason}"), None
+        except main.WorkspaceLockBusy:
+            # A student lock still held, typically by a pod that just died: wait for it.
+            busy = True
+            result = {}
         except main.HTTPException as error:
             code = EXIT_REQUEST if 400 <= error.status_code < 500 else EXIT_CRASH
-            return code, error.status_code, str(error.detail), None
+            return code, error.status_code, redact(str(error.detail)), None
         except Exception as error:  # noqa: BLE001
-            logger.exception("Workspace job 예외")
-            return EXIT_CRASH, 500, f"{type(error).__name__}: {error}", None
-        if result.get("in_progress"):
+            logger.error("Workspace job 예외: %s",
+                         redact("".join(traceback.format_exception(type(error), error, error.__traceback__)), 4000))
+            return EXIT_CRASH, 500, redact(f"{type(error).__name__}: {error}"), None
+        if busy or result.get("in_progress"):
             # Another runner (or an old inline request) still holds the lease.
-            if time.monotonic() > deadline:
+            if time.monotonic() > deadline or stop_requested.is_set():
                 return EXIT_BUSY, 409, "operation_lock_busy", None
+            progress.advance()  # waiting for a lock is not a stalled copy
             time.sleep(15)
             continue
         if not result.get("completed"):
