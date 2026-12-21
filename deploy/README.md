@@ -1,5 +1,9 @@
 # JCode 배포 구성
 
+> 운영(`watcher`) 배포는 2026-12-21부터 [mindungil/jcode-infra](https://github.com/mindungil/jcode-infra)의 `gitops/jcode`에서 Argo CD로 관리합니다.
+> `main`에 변경이 들어가면 `Publish images` 워크플로가 이미지를 Harbor에 올리고 jcode-infra에 digest 변경 PR을 엽니다.
+> 그 PR을 병합하고 Argo CD에서 jcode 앱을 동기화하면 배포됩니다. 아래 내용과 `deploy.sh`는 이전 방식의 기록입니다.
+
 `deploy/cluster`에는 기존 운영 권한과 충돌하지 않는 v2 ClusterRole과 AdmissionPolicy가 있습니다.
 `deploy/base`에는 Generator, Bootstrap, Router, Squid Exporter의 공통 리소스가 있습니다.
 `deploy/production-state`에는 운영 복구에 필요한 비밀값 제외 ConfigMap, PVC 규격,
