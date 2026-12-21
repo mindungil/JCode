@@ -3,9 +3,9 @@ kind: Kustomization
 resources:
   - bootstrap-controller.yaml
   - workspace-controller.yaml
+  - workspace-jobs.yaml
   - router.yaml
   - squid-exporter.yaml
-  - archive-cleanup.yaml
 labels:
   - pairs:
       app.kubernetes.io/part-of: jcode

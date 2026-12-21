@@ -14,17 +14,23 @@ import uuid
 import zipfile
 import logging
 import requests
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from typing import Callable, Optional
 from fastapi import FastAPI, HTTPException, Depends, status, Request, Form, File, UploadFile, Header
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 from kubernetes import client, config
 from kubernetes.client.rest import ApiException
 from prometheus_fastapi_instrumentator import Instrumentator
 import jwt
+
+import telemetry
+import workspace_copy
+import workspace_jobs
+from workspace_copy import StorageFailure
 
 # # Prometheus client import
 # from prometheus_client import Counter, Histogram, Gauge, generate_latest, CONTENT_TYPE_LATEST, CollectorRegistry, multiprocess, PlatformCollector, ProcessCollector
@@ -35,9 +41,14 @@ import jwt
 
 # 로깅 설정
 LOG_FILE = os.getenv("LOG_FILE", "/tmp/app.log")
+# "api" serves Backend requests. "job" and "dispatcher" run the workspace job queue
+# and never accept requests, so they need no service credential.
+GENERATOR_ROLE = os.getenv("JCODE_GENERATOR_ROLE", "api").strip() or "api"
+# Every log line carries "[trace_id,span_id] " when a span is active (Loki links it to Tempo).
+telemetry.install_log_trace_context()
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s - %(message)s",
+    format="%(asctime)s [%(levelname)s] %(trace_ref)s%(name)s - %(message)s",
     handlers=[
         logging.FileHandler(LOG_FILE),
         logging.StreamHandler()
@@ -51,6 +62,9 @@ app = FastAPI()
 # Instrumentator 객체 생성 및 앱에 미들웨어 적용
 instrumentator = Instrumentator()
 instrumentator.instrument(app).expose(app, include_in_schema=False, endpoint="/metrics")
+if GENERATOR_ROLE == "api":
+    telemetry.setup("jcode-generator")
+    telemetry.instrument_fastapi(app)
 
 # Backend→Generator 전용 자격증명. 사용자 JWT와 키·audience를 공유하지 않는다.
 SERVICE_SECRET = os.getenv("GENERATOR_SERVICE_SECRET")
@@ -58,7 +72,7 @@ SERVICE_ALGORITHM = os.getenv("GENERATOR_SERVICE_ALGORITHM", "HS256")
 SERVICE_ISSUER = os.getenv("GENERATOR_SERVICE_ISSUER", "jcode-backend")
 SERVICE_AUDIENCE = os.getenv("GENERATOR_SERVICE_AUDIENCE", "jcode-generator")
 SERVICE_SUBJECT = os.getenv("GENERATOR_SERVICE_SUBJECT", "jcode-backend")
-if not SERVICE_SECRET or len(SERVICE_SECRET.encode("utf-8")) < 32:
+if GENERATOR_ROLE == "api" and (not SERVICE_SECRET or len(SERVICE_SECRET.encode("utf-8")) < 32):
     raise RuntimeError("GENERATOR_SERVICE_SECRET은 32 byte 이상으로 설정해야 합니다.")
 if SERVICE_ALGORITHM != "HS256":
     raise RuntimeError("GENERATOR_SERVICE_ALGORITHM은 HS256만 허용합니다.")
@@ -95,6 +109,17 @@ WORKSPACE_SETTINGS = {
     "workbench.settings.showAISearchToggle": False,
     "telemetry.telemetryLevel": "off",
 }
+# Closed assignments stay visible but are mounted read-only. The label suffix and
+# editor setting only explain that state; the readOnly volume mount enforces it.
+READ_ONLY_ASSIGNMENT_LABEL_SUFFIX = " (마감)"
+READ_ONLY_SETTING = "files.readonlyInclude"
+# Mounted read-only in place of a closed assignment the student has no directory for
+# (joined late, re-joined, or a legacy finalization moved it). Creating the real
+# assignment directory instead would break reopen/restore and archive decisions.
+READ_ONLY_PLACEHOLDER = "closed-assignment-empty"
+# Where course workspaces mount assignment folders inside the pod. The editor's
+# read-only pattern must use the same path as the volume mounts.
+ASSIGNMENT_MOUNT_ROOT = "/home/coder/project/assignments"
 CODE_SERVER_POLICY = {
     # Actual AI installation enforcement is in the pinned code-server image.
     "AllowedExtensions": {"*": True},
@@ -194,6 +219,9 @@ class DeployRequest(BaseModel):
     hw_count: int = Field(default=0, ge=0, le=100)
     prac_count: int = Field(default=0, ge=0, le=10)
     assignment_dirs: list[str] = Field(default=[])
+    # Closed assignments that are shown read-only. They are never created here:
+    # a missing live directory is simply not mounted.
+    read_only_assignment_dirs: list[str] = Field(default=[])
     assignment_labels: dict[str, str] = Field(default={})
     policy_revision: int = Field(default=0, ge=0)
     mount_hash: str = Field(default="", pattern=r"^[0-9a-f]{64}$")
@@ -257,6 +285,9 @@ class AssignmentArchiveRequest(BaseModel):
     display_name: Optional[str] = Field(default=None, min_length=1, max_length=50)
     retention_days: int = Field(default=90, ge=1, le=3650)
     finalization_generation: int = Field(default=1, ge=1)
+    # Set by Backends that keep closed assignments mounted read-only. Finalization
+    # then leaves the visibility descriptors to the JCode policy reconciler.
+    retain_workspace_descriptors: bool = False
     starter_artifact_key: Optional[str] = None
     starter_checksum: Optional[str] = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     starter_overwrite_policy: str = "PRESERVE_EXISTING"
@@ -504,6 +535,12 @@ def validate_workspace_profile(
 
 
 def validate_deploy_session(request: DeployRequest) -> None:
+    if request.read_only_assignment_dirs and (
+        request.use_snapshot
+        or request.session_kind != "STANDARD"
+        or request.workspace_scope != "COURSE"
+    ):
+        raise HTTPException(status_code=409, detail="읽기 전용 과제 마운트는 강의 단위 일반 세션에서만 사용할 수 있습니다.")
     if request.use_snapshot:
         if request.session_kind not in {"STANDARD", "SNAPSHOT"} or request.assignment_workspace_key is not None:
             raise HTTPException(status_code=409, detail="SNAPSHOT 세션 계약이 올바르지 않습니다.")
@@ -655,7 +692,7 @@ def read_workspace_identity(student_dir: Path) -> Optional[str]:
         return None
     try:
         value = identity.read_text(encoding="ascii").strip()
-    except OSError:
+    except (OSError, ValueError):
         return None
     return value if re.fullmatch(r"[0-9a-f]{32}", value) else None
 
@@ -690,7 +727,9 @@ def operation_fingerprint(operation_name: str, request: BaseModel) -> str:
     request_data = request.model_dump(mode="json")
     # These values can legitimately converge while a multi-batch operation is running;
     # they do not change the NFS mutation represented by the operation key.
-    for field in ("display_name", "deployments", "services"):
+    # retain_workspace_descriptors is also excluded so ledgers written before the
+    # field existed stay valid across a rolling Generator/Backend upgrade.
+    for field in ("display_name", "deployments", "services", "retain_workspace_descriptors"):
         request_data.pop(field, None)
     canonical = json.dumps(
         {"operation": operation_name, "request": request_data},
@@ -773,8 +812,50 @@ def try_acquire_directory_lock(lock: Path, stale_seconds: int) -> Optional[str]:
     return owner
 
 
+class WorkspaceProgress:
+    """Progress of one workspace operation run, fed by the copy engine."""
+
+    def __init__(self) -> None:
+        self._mutex = threading.Lock()
+        self.files = 0
+        self.bytes = 0
+        self.students = 0
+        self.last_progress = time.monotonic()
+
+    def advance(self, files: int = 0, size: int = 0) -> None:
+        with self._mutex:
+            self.files += files
+            self.bytes += size
+            self.last_progress = time.monotonic()
+
+    def student_done(self) -> None:
+        with self._mutex:
+            self.students += 1
+            self.last_progress = time.monotonic()
+
+    def idle_seconds(self) -> float:
+        return time.monotonic() - self.last_progress
+
+
+def workspace_stall_seconds() -> int:
+    return max(60, int(os.getenv("WORKSPACE_STALL_SECONDS", "900")))
+
+
+def make_lock_fence(lock: Path, owner: str) -> Callable[[], None]:
+    """Raise unless this process still owns ``lock`` (checked before publishing a result)."""
+    def fence() -> None:
+        if read_lock_owner(lock) != owner:
+            raise StorageFailure("lease_lost", lock.name)
+    return fence
+
+
 @contextmanager
-def keep_directory_lock_alive(lock: Path, stale_seconds: int, owner: str):
+def keep_directory_lock_alive(
+    lock: Path,
+    stale_seconds: int,
+    owner: str,
+    progress: Optional[WorkspaceProgress] = None,
+):
     stop = threading.Event()
 
     def heartbeat() -> None:
@@ -783,6 +864,10 @@ def keep_directory_lock_alive(lock: Path, stale_seconds: int, owner: str):
             try:
                 if read_lock_owner(lock) != owner:
                     return
+                # A stuck copy must not keep its lease forever: stop renewing once no
+                # file has been copied for the stall window, so another runner can resume.
+                if progress is not None and progress.idle_seconds() > workspace_stall_seconds():
+                    continue
                 os.utime(lock, None)
             except FileNotFoundError:
                 return
@@ -805,7 +890,7 @@ def keep_directory_lock_alive(lock: Path, stale_seconds: int, owner: str):
 
 
 @contextmanager
-def student_workspace_lock(student_key: str):
+def student_workspace_lock(student_key: str, progress: Optional[WorkspaceProgress] = None):
     if not re.fullmatch(r"[A-Za-z0-9._-]{1,160}", student_key):
         raise HTTPException(status_code=400, detail="학생 Workspace 식별자가 올바르지 않습니다.")
     lock_root = Path(NFS_MOUNT_PATH) / ".jcode-student-locks"
@@ -814,9 +899,79 @@ def student_workspace_lock(student_key: str):
     stale_seconds = int(os.getenv("WORKSPACE_STUDENT_LOCK_STALE_SECONDS", "300"))
     owner = try_acquire_directory_lock(lock, stale_seconds)
     if owner is None:
-        raise HTTPException(status_code=409, detail="학생 Workspace 작업이 이미 진행 중입니다.")
-    with keep_directory_lock_alive(lock, stale_seconds, owner):
-        yield
+        raise WorkspaceLockBusy()
+    with keep_directory_lock_alive(lock, stale_seconds, owner, progress):
+        yield make_lock_fence(lock, owner)
+
+
+class WorkspaceLockBusy(HTTPException):
+    """Another runner still holds a student's workspace lock (it may be a dead pod's fresh lock)."""
+
+    def __init__(self) -> None:
+        super().__init__(status_code=409, detail="학생 Workspace 작업이 이미 진행 중입니다.")
+
+
+class WorkspaceStudentsFailed(Exception):
+    """Some students could not be processed; the rest of the operation is done."""
+
+    def __init__(self, count: int, reason: str, status_code: int = 500):
+        super().__init__(f"{count} student(s) failed: {reason}")
+        self.count = count
+        self.reason = reason
+        self.status_code = status_code
+
+
+STORAGE_SPACE_CODES = ("no_space", "insufficient_space", "insufficient_inodes")
+
+
+@app.exception_handler(StorageFailure)
+async def storage_failure_handler(_request, error: StorageFailure):
+    status_code = 507 if error.code in STORAGE_SPACE_CODES else 503
+    return JSONResponse(status_code=status_code, content={"detail": f"workspace_storage:{error.code}"})
+
+
+@app.exception_handler(WorkspaceStudentsFailed)
+async def students_failed_handler(_request, error: WorkspaceStudentsFailed):
+    return JSONResponse(
+        status_code=error.status_code if 400 <= error.status_code < 600 else 500,
+        content={"detail": redact_reason(f"workspace_students_failed:{error.count}:{error.reason}", 500)},
+    )
+
+
+_REDACT_PATH = re.compile(r"""'[^']*/[^']*'|"[^"]*/[^"]*"|(?:^|(?<=[\s(=:]))/\S*""")
+
+
+def redact_reason(text: str, limit: int = 300) -> str:
+    """Strip storage paths from a failure reason before it leaves the process."""
+    return _REDACT_PATH.sub("<path>", str(text))[:limit]
+
+
+def describe_student_failure(error: Exception) -> tuple:
+    """Status and reason for the ledger, logs and the Backend, without storage paths."""
+    if isinstance(error, HTTPException):
+        status_code, reason = error.status_code, str(error.detail)
+    elif isinstance(error, OSError):
+        status_code, reason = 500, f"{type(error).__name__}: {error.strerror or error}"
+    else:
+        status_code, reason = 500, f"{type(error).__name__}: {error}"
+    return status_code, redact_reason(reason)
+
+
+def operation_state_paths(operation_key: str) -> tuple:
+    state_root = Path(NFS_MOUNT_PATH) / ".jcode-operations"
+    state_root.mkdir(parents=True, exist_ok=True)
+    state_id = hashlib.sha256(operation_key.encode("utf-8")).hexdigest()
+    return state_root / f"{state_id}.json", state_root / f"{state_id}.lock"
+
+
+def read_operation_state(operation_key: str) -> Optional[dict]:
+    state_path, _ = operation_state_paths(operation_key)
+    try:
+        return json.loads(state_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as error:
+        raise HTTPException(status_code=409, detail="작업 원장을 읽을 수 없습니다.") from error
 
 
 def process_workspace_batch(
@@ -826,20 +981,27 @@ def process_workspace_batch(
     fingerprint: str,
     worker: Callable[[Path], dict[str, int]],
     bounded: bool = True,
+    progress: Optional[WorkspaceProgress] = None,
+    should_stop: Optional[Callable[[], bool]] = None,
 ) -> dict:
+    """Apply ``worker`` to every student of a course, resumably.
+
+    A student that fails is recorded and skipped so the others still finish;
+    the call then raises WorkspaceStudentsFailed once only failed students are
+    left, so the Backend retries them with backoff. A StorageFailure stops the
+    run at once because every later student would fail the same way.
+    """
     if not re.fullmatch(r"[A-Za-z0-9._-]{16,64}", operation_key):
         raise HTTPException(status_code=400, detail="Idempotency-Key 형식이 올바르지 않습니다.")
-    state_root = Path(NFS_MOUNT_PATH) / ".jcode-operations"
-    state_root.mkdir(parents=True, exist_ok=True)
-    state_id = hashlib.sha256(operation_key.encode("utf-8")).hexdigest()
-    state_path = state_root / f"{state_id}.json"
-    lock_path = state_root / f"{state_id}.lock"
+    state_path, lock_path = operation_state_paths(operation_key)
     stale_seconds = int(os.getenv("WORKSPACE_OPERATION_LOCK_STALE_SECONDS", "300"))
     owner = try_acquire_directory_lock(lock_path, stale_seconds)
     if owner is None:
         return {"completed": False, "in_progress": True}
+    progress = progress or WorkspaceProgress()
+    started = time.monotonic()
 
-    with keep_directory_lock_alive(lock_path, stale_seconds, owner):
+    with keep_directory_lock_alive(lock_path, stale_seconds, owner, progress):
         if state_path.is_file():
             try:
                 state = json.loads(state_path.read_text(encoding="utf-8"))
@@ -861,6 +1023,8 @@ def process_workspace_batch(
         # was archived and recreated under the same name is never mistaken for the old one.
         processed = stored_processed if isinstance(stored_processed, dict) else {}
         totals = {key: int(value) for key, value in (state.get("totals") or {}).items()}
+        failed = dict(state.get("failed") or {})
+        results = dict(state.get("results") or {})
         batch_size = (
             max(1, int(os.getenv("WORKSPACE_OPERATION_BATCH_SIZE", "25")))
             if bounded else max(1, len(students))
@@ -869,52 +1033,168 @@ def process_workspace_batch(
             max(1.0, float(os.getenv("WORKSPACE_OPERATION_BATCH_SECONDS", "20")))
             if bounded else float("inf")
         )
+        max_consecutive = max(1, int(os.getenv("WORKSPACE_MAX_CONSECUTIVE_FAILURES", "5")))
+        operation_fence = make_lock_fence(lock_path, owner)
         deadline = time.monotonic() + batch_seconds
         handled = 0
-        for student_dir in students:
+        succeeded = 0
+        consecutive_failures = 0
+        retried_failures = set()
+
+        def save() -> None:
+            # A runner that lost the lease must not overwrite the new owner's ledger.
+            operation_fence()
+            state.update(
+                processed=dict(sorted(processed.items())),
+                totals=totals,
+                failed=dict(sorted(failed.items())),
+                results=dict(sorted(results.items())),
+                total=len(students),
+                updatedAt=int(time.time()),
+            )
+            write_operation_state(state_path, state)
+
+        def record_failure(name: str, status_code: int, reason: str) -> None:
+            failed[name] = {"reason": reason, "status": status_code, "at": time.time()}
+            retried_failures.add(name)
+
+        def order(item: Path) -> tuple:
+            # Students that failed before go last, least recently tried first, so one
+            # bad workspace never blocks the rest and every failed one gets its turn.
+            previous = failed.get(item.name)
+            return (previous is not None, float(previous.get("at", 0)) if previous else 0.0, item.name)
+
+        for student_dir in sorted(students, key=order):
             if handled >= batch_size or time.monotonic() >= deadline:
                 break
-            with student_workspace_lock(student_dir.name):
+            if should_stop is not None and should_stop():
+                break
+            student_started = time.monotonic()
+            reports: list = []
+            with ExitStack() as student_scope:
+                try:
+                    student_fence = student_scope.enter_context(
+                        student_workspace_lock(student_dir.name, progress)
+                    )
+                except HTTPException as error:
+                    # Another operation holds this student; retry it after the others.
+                    record_failure(student_dir.name, error.status_code, redact_reason(error.detail))
+                    handled += 1
+                    save()
+                    continue
                 # Membership archival can move this directory after the batch took
                 # its snapshot. Revalidate under the shared student lock so a stale
                 # Path never recreates a withdrawn user's workspace metadata.
                 if not student_dir.is_dir() or student_dir.is_symlink():
                     continue
-                identity = ensure_workspace_identity(student_dir)
+                try:
+                    identity = ensure_workspace_identity(student_dir)
+                except OSError as error:
+                    if workspace_copy.storage_failure_code(error):
+                        save()
+                        raise StorageFailure(workspace_copy.storage_failure_code(error), "identity") from error
+                    record_failure(student_dir.name, *describe_student_failure(error))
+                    handled += 1
+                    save()
+                    continue
+                except HTTPException as error:
+                    record_failure(student_dir.name, *describe_student_failure(error))
+                    handled += 1
+                    save()
+                    continue
                 if processed.get(student_dir.name) == identity:
                     continue
-                delta = worker(student_dir)
+                tokens = (
+                    workspace_copy.PROGRESS.set(progress.advance),
+                    workspace_copy.FENCE.set(lambda: (operation_fence(), student_fence())),
+                    workspace_copy.REPORTS.set(reports),
+                )
+                try:
+                    delta = worker(student_dir)
+                except StorageFailure as error:
+                    save()
+                    if bounded:
+                        telemetry.record_operation(operation_name, "storage_failure",
+                                                   time.monotonic() - started, "inline")
+                    logger.error("Workspace 작업 중단(저장소): operation=%s code=%s",
+                                 operation_name, error.code)
+                    raise
+                except Exception as error:  # noqa: BLE001 - isolate one student's failure
+                    status_code, reason = describe_student_failure(error)
+                    record_failure(student_dir.name, status_code, reason)
+                    handled += 1
+                    consecutive_failures += 1
+                    save()
+                    telemetry.record_student(operation_name, "failed", reports,
+                                             time.monotonic() - student_started)
+                    logger.warning(
+                        "Workspace 작업 학생 실패: operation=%s student_index=%d reason=%s",
+                        operation_name, handled, reason,
+                    )
+                    if consecutive_failures >= max_consecutive:
+                        raise StorageFailure("repeated_student_failures", reason) from error
+                    continue
+                finally:
+                    for variable, token in zip(
+                        (workspace_copy.PROGRESS, workspace_copy.FENCE, workspace_copy.REPORTS), tokens
+                    ):
+                        variable.reset(token)
+            consecutive_failures = 0
+            failed.pop(student_dir.name, None)
+            partial_files = sum(len(report.failed) for report in reports)
+            if partial_files:
+                results[student_dir.name] = {"status": "partial", "failed_files": partial_files}
+            else:
+                results.pop(student_dir.name, None)
             for key, value in delta.items():
                 totals[key] = totals.get(key, 0) + int(value)
             processed[student_dir.name] = identity
             handled += 1
-            state.update(
-                processed=dict(sorted(processed.items())),
-                totals=totals,
-                updatedAt=int(time.time()),
-            )
-            write_operation_state(state_path, state)
+            succeeded += 1
+            progress.student_done()
+            save()
+            telemetry.record_student(operation_name, "partial" if partial_files else "ok", reports,
+                                     time.monotonic() - student_started)
 
         current_processed = set()
         for student in students:
             identity = read_workspace_identity(student)
             if identity is not None and processed.get(student.name) == identity:
                 current_processed.add(student.name)
+        current_names = {student.name for student in students}
+        remaining = current_names - current_processed
+        failed = {name: value for name, value in failed.items() if name in remaining}
+        results = {name: value for name, value in results.items() if name in current_processed}
         completed = len(current_processed) == len(students)
-        state.update(
-            processed=dict(sorted(processed.items())),
-            totals=totals,
-            completed=completed,
-            updatedAt=int(time.time()),
-        )
-        write_operation_state(state_path, state)
-        return {
+        state["completed"] = completed
+        save()
+        response = {
             "completed": completed,
             "processed": len(current_processed),
             "processed_students": sorted(current_processed),
             "total": len(students),
             **totals,
         }
+        partial_count = sum(1 for value in results.values() if value.get("status") == "partial")
+        if partial_count:
+            response["partial_students"] = partial_count
+        if failed:
+            response["failed_students"] = len(failed)
+            # Only failed students are left and either each was retried in this run,
+            # or this run retried some and none succeeded (a bounded batch that ran out
+            # of time): report an error so the Backend counts an attempt and backs off.
+            if remaining <= set(failed) and (
+                set(failed) <= retried_failures or (retried_failures and not succeeded)
+            ):
+                first = failed[sorted(failed)[0]]
+                if bounded:
+                    telemetry.record_operation(operation_name, "students_failed",
+                                               time.monotonic() - started, "inline")
+                raise WorkspaceStudentsFailed(len(failed), first["reason"], int(first.get("status", 500)))
+        if bounded:
+            telemetry.record_operation(operation_name, "completed" if completed else "pending",
+                                       time.monotonic() - started, "inline")
+        return response
 
 
 def reject_symlink_path(root: Path, candidate: Path) -> None:
@@ -1005,11 +1285,77 @@ def write_workspace_json(student_dir: Path, filename: str, payload: dict) -> Non
         temporary_path.unlink(missing_ok=True)
 
 
+def assignment_read_only_pattern(workspace_key: str) -> str:
+    return f"{ASSIGNMENT_MOUNT_ROOT}/{workspace_key}/**"
+
+
+def read_only_assignment_label(label: str) -> str:
+    # Keep the folder label within the 50 character descriptor limit.
+    return f"{label[:50 - len(READ_ONLY_ASSIGNMENT_LABEL_SUFFIX)].rstrip()}{READ_ONLY_ASSIGNMENT_LABEL_SUFFIX}"
+
+
+def assignment_workspace_settings(workspace_key: str, read_only: bool) -> dict:
+    settings = dict(WORKSPACE_SETTINGS)
+    if read_only:
+        settings[READ_ONLY_SETTING] = {assignment_read_only_pattern(workspace_key): True}
+    return settings
+
+
+def descriptor_marks_read_only(payload: dict, workspace_key: str) -> bool:
+    settings = payload.get("settings") if isinstance(payload, dict) else None
+    patterns = settings.get(READ_ONLY_SETTING) if isinstance(settings, dict) else None
+    return isinstance(patterns, dict) and patterns.get(assignment_read_only_pattern(workspace_key)) is True
+
+
+def read_assignment_descriptor_read_only(student_dir: Path, workspace_key: str) -> bool:
+    descriptor = student_dir / ".jcode" / f"{workspace_key}.code-workspace"
+    if not descriptor.is_file() or descriptor.is_symlink():
+        return False
+    try:
+        return descriptor_marks_read_only(json.loads(descriptor.read_text(encoding="utf-8")), workspace_key)
+    except (OSError, json.JSONDecodeError):
+        return False
+
+
+READ_ONLY_PLACEHOLDER_README = """# 작업 파일이 없는 과제
+
+이 학생 작업공간에는 이 과제의 마감 시점 파일이 없습니다.
+
+- 마감 후 강의에 등록했거나 다시 등록한 경우, 이전 작업은 보관되어 여기에 표시되지 않습니다.
+- 제출 내용 확인이 필요하면 담당 교수님 또는 조교에게 문의하세요.
+"""
+
+
+def ensure_read_only_placeholder(student_dir: Path) -> None:
+    metadata_dir = student_dir / ".jcode"
+    placeholder = metadata_dir / READ_ONLY_PLACEHOLDER
+    reject_symlink_path(student_dir, metadata_dir)
+    reject_symlink_path(student_dir, placeholder)
+    placeholder.mkdir(parents=True, exist_ok=True)
+    if not placeholder.is_dir():
+        raise HTTPException(status_code=409, detail="읽기 전용 과제 자리표시 경로를 사용할 수 없습니다.")
+    os.chown(metadata_dir, 1000, 1000)
+    os.chown(placeholder, 1000, 1000)
+    # An empty folder reads as lost work; explain why nothing is there.
+    readme = placeholder / "README.md"
+    reject_symlink_path(student_dir, readme)
+    if not readme.exists():
+        readme.write_text(READ_ONLY_PLACEHOLDER_README, encoding="utf-8")
+        os.chown(readme, 1000, 1000)
+        os.chmod(readme, 0o644)
+
+
 def read_assignment_workspace_entries(student_dir: Path) -> list[dict[str, str]]:
+    return read_assignment_workspace_folders(student_dir)[0]
+
+
+def read_assignment_workspace_folders(student_dir: Path) -> tuple[list[dict[str, str]], list[str]]:
+    """Return general workspace folders and the closed assignment keys among them."""
     metadata_dir = student_dir / ".jcode"
     if not metadata_dir.is_dir() or metadata_dir.is_symlink():
-        return []
+        return [], []
     entries = []
+    read_only_keys = []
     descriptors = sorted(
         metadata_dir.glob("assignment-*.code-workspace"),
         key=lambda path: int(path.name.removeprefix("assignment-").removesuffix(".code-workspace"))
@@ -1020,15 +1366,22 @@ def read_assignment_workspace_entries(student_dir: Path) -> list[dict[str, str]]
         workspace_key = descriptor.name.removesuffix(".code-workspace")
         if not re.fullmatch(r"assignment-[1-9][0-9]*", workspace_key):
             continue
-        if not (student_dir / workspace_key).is_dir() or descriptor.is_symlink():
+        if descriptor.is_symlink():
             continue
         try:
-            folders = json.loads(descriptor.read_text(encoding="utf-8")).get("folders", [])
+            payload = json.loads(descriptor.read_text(encoding="utf-8"))
+            folders = payload.get("folders", [])
             label = validate_workspace_display_name(folders[0]["name"], 50)
-        except (OSError, json.JSONDecodeError, IndexError, KeyError, TypeError, HTTPException):
+        except (OSError, json.JSONDecodeError, IndexError, KeyError, TypeError, AttributeError, HTTPException):
+            continue
+        read_only = descriptor_marks_read_only(payload, workspace_key)
+        # A closed assignment without a live directory is mounted from the placeholder.
+        if not read_only and not (student_dir / workspace_key).is_dir():
             continue
         entries.append({"name": label, "path": f"../assignments/{workspace_key}"})
-    return entries
+        if read_only:
+            read_only_keys.append(workspace_key)
+    return entries, read_only_keys
 
 
 def remove_stale_assignment_workspace_descriptors(student_dir: Path, workspace_keys: list[str]) -> None:
@@ -1073,12 +1426,18 @@ def write_general_workspace_descriptor(student_dir: Path, display_name: Optional
     os.chown(personal_workspace, 1000, 1000)
     ensure_personal_workspace_readme(personal_workspace)
     remove_empty_legacy_workspace_dirs(student_dir)
+    assignment_folders, read_only_keys = read_assignment_workspace_folders(student_dir)
+    settings = dict(WORKSPACE_SETTINGS)
+    if read_only_keys:
+        settings[READ_ONLY_SETTING] = {
+            assignment_read_only_pattern(workspace_key): True for workspace_key in read_only_keys
+        }
     payload = {
         "folders": [
             {"name": PERSONAL_WORKSPACE_LABEL, "path": "../workspace"},
-            *read_assignment_workspace_entries(student_dir),
+            *assignment_folders,
         ],
-        "settings": WORKSPACE_SETTINGS,
+        "settings": settings,
     }
     write_workspace_json(student_dir, descriptor_name, payload)
     # Keep the old path during rolling upgrades; new Backend instances open the named file.
@@ -1088,20 +1447,33 @@ def write_general_workspace_descriptor(student_dir: Path, display_name: Optional
             stale.unlink(missing_ok=True)
 
 
-def write_assignment_workspace_descriptor(student_dir: Path, workspace_key: str, display_name: Optional[str]) -> None:
-    """Keep the stable directory key while showing the configured assignment name in code-server."""
+def write_assignment_workspace_descriptor(
+    student_dir: Path,
+    workspace_key: str,
+    display_name: Optional[str],
+    read_only: Optional[bool] = None,
+) -> None:
+    """Keep the stable directory key while showing the configured assignment name in code-server.
+
+    ``read_only=None`` keeps the state chosen by the last JCode policy deploy, so
+    metadata updates cannot make a closed assignment look writable again.
+    """
     if display_name is None:
         return
     label = validate_workspace_display_name(display_name, 50)
-    settings = {"settings": WORKSPACE_SETTINGS}
+    if read_only is None:
+        read_only = read_assignment_descriptor_read_only(student_dir, workspace_key)
+    folder_label = read_only_assignment_label(label) if read_only else label
+    settings = {"settings": assignment_workspace_settings(workspace_key, read_only)}
     write_workspace_json(student_dir, f"{workspace_key}.code-workspace", {
-        "folders": [{"name": label, "path": f"../assignments/{workspace_key}"}],
+        "folders": [{"name": folder_label, "path": f"../assignments/{workspace_key}"}],
         **settings,
     })
     named_dir = student_dir / ".jcode" / "assignments" / workspace_key
+    # The file name follows the plain assignment name; Backend derives the launch path from it.
     named_filename = assignment_workspace_filename(label)
     named_payload = {
-        "folders": [{"name": label, "path": f"../../../assignments/{workspace_key}"}],
+        "folders": [{"name": folder_label, "path": f"../../../assignments/{workspace_key}"}],
         **settings,
     }
     write_workspace_json(student_dir, f"assignments/{workspace_key}/{named_filename}", named_payload)
@@ -1187,10 +1559,12 @@ def write_system_mutation_marker(
 
 
 def chown_tree(target: Path) -> None:
+    counter = [0]
     for current, directories, files in os.walk(target):
         os.chown(current, 1000, 1000, follow_symlinks=False)
         for name in directories + files:
             os.chown(os.path.join(current, name), 1000, 1000, follow_symlinks=False)
+            workspace_copy.report_activity(counter)
 
 
 def apply_starter_artifact(
@@ -1267,62 +1641,115 @@ def apply_starter_artifact(
     return True
 
 
+def _prepare_archive_copy(source: Path, destination: Path, exclude_virtualenvs: bool = True) -> Path:
+    """Check space and clear old leftovers, then return a fresh partial path for ``destination``."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    workspace_copy.remove_stale_partials(destination)
+    required_bytes, required_entries = workspace_copy.estimate_tree(source, exclude_virtualenvs)
+    workspace_copy.ensure_capacity(destination.parent, required_bytes, required_entries)
+    return workspace_copy.partial_path(destination, uuid.uuid4().hex[:12])
+
+
 def move_directory_safely(source: Path, destination: Path, marker: Optional[dict] = None) -> None:
-    """같은 파일시스템에서는 원자적으로, 다른 PVC 사이에서는 완료 경로를 분리해 이동합니다."""
+    """같은 파일시스템에서는 원자적으로, 다른 PVC 사이에서는 완료 경로를 분리해 이동합니다.
+
+    Virtualenv tooling (interpreter, installed packages) is not archived; it is
+    replaced by a package list, while a student's own files are always kept. A move
+    never deletes the source while any of its files failed to copy, and the source
+    leaves its place in one rename, so an interrupted move is either not published
+    or only has a hidden leftover to clean up.
+    """
     if source.is_symlink() or destination.is_symlink():
         raise HTTPException(status_code=409, detail="보관 경로에 symlink를 사용할 수 없습니다.")
     if not source.is_dir():
-        raise HTTPException(status_code=404, detail=f"이동할 경로가 없습니다: {source.name}")
+        raise HTTPException(status_code=404, detail="이동할 경로가 없습니다.")
     if destination.exists():
-        raise HTTPException(status_code=409, detail=f"원본과 대상 경로가 함께 존재합니다: {source.name}")
+        # Published by an earlier run that stopped before the source was taken away.
+        # Finish only when the archive provably holds every source file.
+        if not workspace_copy.is_complete_copy(source, destination):
+            raise HTTPException(status_code=409, detail="원본과 대상 경로가 함께 존재합니다.")
+        workspace_copy.check_fence()
+        workspace_copy.discard_moved_source(source)
+        _write_retention_marker(destination, marker)
+        return
     destination.parent.mkdir(parents=True, exist_ok=True)
     try:
+        workspace_copy.check_fence()
         source.rename(destination)
     except OSError as error:
         if error.errno != errno.EXDEV:
             raise
-        temporary = destination.with_name(f".{destination.name}.partial")
+    else:
+        _write_retention_marker(destination, marker)
+        workspace_copy.prune_virtualenvs(destination)
+        return
+    temporary = _prepare_archive_copy(source, destination)
+    try:
+        report = workspace_copy.copy_tree(source, temporary)
+        if report.failed:
+            raise HTTPException(
+                status_code=409,
+                detail=f"복사하지 못한 파일 {len(report.failed)}개가 있어 원본을 남겼습니다.",
+            )
+        _write_retention_marker(temporary, marker)
+        workspace_copy.check_fence()
+        os.replace(temporary, destination)
+    finally:
         if temporary.exists():
-            shutil.rmtree(temporary)
-        try:
-            shutil.copytree(source, temporary, symlinks=True)
-            if marker is not None:
-                (temporary / ".retention.json").write_text(
-                    json.dumps(marker, ensure_ascii=False), encoding="utf-8"
-                )
-            os.replace(temporary, destination)
-            shutil.rmtree(source)
-        finally:
-            if temporary.exists():
-                shutil.rmtree(temporary)
+            workspace_copy.remove_tree(temporary)
+    workspace_copy.discard_moved_source(source)
+
+
+def _write_retention_marker(directory: Path, marker: Optional[dict]) -> None:
     if marker is not None:
-        (destination / ".retention.json").write_text(
-            json.dumps(marker, ensure_ascii=False), encoding="utf-8"
-        )
+        (directory / ".retention.json").write_text(json.dumps(marker, ensure_ascii=False), encoding="utf-8")
 
 
 def copy_directory_immutable(source: Path, destination: Path, marker: dict) -> bool:
-    """Create one immutable finalization generation while leaving the live workspace untouched."""
+    """Create one immutable finalization generation while leaving the live workspace untouched.
+
+    Files that cannot be read are listed in the archive manifest instead of failing
+    the student; virtualenvs are replaced by a package list.
+    """
     if source.is_symlink() or destination.is_symlink():
         raise HTTPException(status_code=409, detail="최종본 경로에 symlink를 사용할 수 없습니다.")
     if not source.is_dir():
         raise HTTPException(status_code=404, detail=f"복사할 경로가 없습니다: {source.name}")
     if destination.exists():
         return False
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    temporary = destination.with_name(f".{destination.name}.partial")
-    if temporary.exists():
-        shutil.rmtree(temporary)
+    temporary = _prepare_archive_copy(source, destination)
     try:
-        shutil.copytree(source, temporary, symlinks=True)
+        workspace_copy.copy_tree(source, temporary)
         (temporary / ".retention.json").write_text(
             json.dumps(marker, ensure_ascii=False), encoding="utf-8"
         )
+        workspace_copy.check_fence()
         os.replace(temporary, destination)
     finally:
         if temporary.exists():
-            shutil.rmtree(temporary)
+            workspace_copy.remove_tree(temporary)
     return True
+
+
+def restore_directory_from_archive(source: Path, destination: Path) -> None:
+    """Copy an archive back into a workspace; nothing appears there until the copy is whole."""
+    temporary = _prepare_archive_copy(source, destination, exclude_virtualenvs=False)
+    try:
+        report = workspace_copy.copy_tree(source, temporary, exclude_virtualenvs=False)
+        if report.failed:
+            # Never hand a student a workspace with files silently missing.
+            raise HTTPException(
+                status_code=409,
+                detail=f"보관본에서 읽지 못한 파일 {len(report.failed)}개가 있어 복원하지 않았습니다.",
+            )
+        (temporary / ".retention.json").unlink(missing_ok=True)
+        (temporary / workspace_copy.ARCHIVE_MANIFEST).unlink(missing_ok=True)
+        chown_tree(temporary)
+        workspace_copy.check_fence()
+        os.replace(temporary, destination)
+    finally:
+        if temporary.exists():
+            workspace_copy.remove_tree(temporary)
 
 
 def get_smoke_workspace_paths(file_path: str, student_num: str) -> tuple[Path, Path]:
@@ -1509,6 +1936,7 @@ def health_contract():
             "inspector-read-only",
             "deployment-observed-readiness",
             "durable-batched-workspace-operations",
+            "closed-assignment-read-only-mounts",
         ],
     }
 
@@ -1599,8 +2027,9 @@ def load_incluster_config_or_fail():
         logger.exception("인클러스터 구성 로딩 실패:")
         raise Exception("인클러스터 구성이 불가능합니다. 이 API는 인클러스터 환경에서만 실행됩니다.")
 
-# 기동 시 1회 인클러스터 설정 로드
-load_incluster_config_or_fail()
+# 기동 시 1회 인클러스터 설정 로드. Workspace Job은 Kubernetes API를 쓰지 않습니다(토큰 미마운트).
+if GENERATOR_ROLE != "job":
+    load_incluster_config_or_fail()
     
 # # --- Prometheus API 모니터링 메트릭 ---
 # http_requests_total = Counter(
@@ -1644,6 +2073,9 @@ def create_deployment(
     workspace_scope: str = "COURSE", assignment_workspace_key: Optional[str] = None,
     policy_revision: int = 0, mount_hash: str = "",
     session_kind: str = "STANDARD", read_only_workspace: bool = False,
+    read_only_assignment_dirs: Optional[list] = None,
+    empty_read_only_assignment_dirs: Optional[list] = None,
+    assignment_placeholder: bool = False,
 ) -> str:
     init_volume_mounts = []
     isolated_extensions = use_snapshot or session_kind == "INSPECTOR"
@@ -1735,7 +2167,14 @@ def create_deployment(
             if not assignment_workspace_key:
                 raise HTTPException(status_code=400, detail="ASSIGNMENT 범위는 assignment_workspace_key가 필요합니다.")
             workspace_key = validate_assignment_workspace_key(assignment_workspace_key)
-            file_path = f"{file_path.rstrip('/')}/{workspace_key}"
+            if assignment_placeholder:
+                # Never let kubelet create a missing student directory (as root) for a
+                # read-only inspection; that would break a later reopen or restore.
+                if not read_only_workspace:
+                    raise HTTPException(status_code=409, detail="빈 과제 자리표시는 읽기 전용 세션에서만 사용할 수 있습니다.")
+                file_path = f"{file_path.rstrip('/')}/.jcode/{READ_ONLY_PLACEHOLDER}"
+            else:
+                file_path = f"{file_path.rstrip('/')}/{workspace_key}"
         if workspace_scope == "ASSIGNMENT":
             workspace_cmd = "true"
             volume_mount = client.V1VolumeMount(
@@ -1762,15 +2201,40 @@ def create_deployment(
             assignment_mounts = [
                 client.V1VolumeMount(
                     name="jcode-vol",
-                    mount_path=f"/home/coder/project/assignments/{workspace_key}",
+                    mount_path=f"{ASSIGNMENT_MOUNT_ROOT}/{workspace_key}",
                     sub_path=f"{file_path.rstrip('/')}/{workspace_key}",
                 )
                 for workspace_key in [
                     validate_assignment_workspace_key(value) for value in (assignment_dirs or [])
                 ]
             ]
+            # Closed assignments: the kernel enforces read-only access inside the pod.
+            # The init container never needs them.
+            read_only_assignment_mounts = [
+                client.V1VolumeMount(
+                    name="jcode-vol",
+                    mount_path=f"{ASSIGNMENT_MOUNT_ROOT}/{workspace_key}",
+                    sub_path=f"{file_path.rstrip('/')}/{workspace_key}",
+                    read_only=True,
+                )
+                for workspace_key in [
+                    validate_assignment_workspace_key(value) for value in (read_only_assignment_dirs or [])
+                ]
+            ] + [
+                client.V1VolumeMount(
+                    name="jcode-vol",
+                    mount_path=f"{ASSIGNMENT_MOUNT_ROOT}/{workspace_key}",
+                    sub_path=f"{file_path.rstrip('/')}/.jcode/{READ_ONLY_PLACEHOLDER}",
+                    read_only=True,
+                )
+                for workspace_key in [
+                    validate_assignment_workspace_key(value) for value in (empty_read_only_assignment_dirs or [])
+                ]
+            ]
             init_volume_mounts.extend([personal_mount, *assignment_mounts])
-            volume_mounts.extend([personal_mount, metadata_mount, *assignment_mounts])
+            volume_mounts.extend([
+                personal_mount, metadata_mount, *assignment_mounts, *read_only_assignment_mounts,
+            ])
         base_cmd = workspace_cmd
 
     init_command = ["sh", "-c", base_cmd]
@@ -2918,11 +3382,21 @@ async def deploy_resources(
             if request.use_snapshot
             else student_workspace_lock(f"{class_div}-{request.student_num}")
         )
+        mounted_read_only_keys: list[str] = []
+        placeholder_read_only_keys: list[str] = []
+        assignment_placeholder = False
         with lock_context:
             prepare_workspace_extension(request.student_num)
             if not request.use_snapshot and request.workspace_scope == "COURSE":
                 workspace_keys = [validate_assignment_workspace_key(value) for value in request.assignment_dirs]
-                unknown_labels = set(request.assignment_labels) - set(workspace_keys)
+                read_only_keys = [
+                    validate_assignment_workspace_key(value) for value in request.read_only_assignment_dirs
+                ]
+                if len(set(workspace_keys)) != len(workspace_keys) or len(set(read_only_keys)) != len(read_only_keys):
+                    raise HTTPException(status_code=400, detail="과제 workspace_key가 중복되었습니다.")
+                if set(workspace_keys) & set(read_only_keys):
+                    raise HTTPException(status_code=400, detail="같은 과제를 쓰기와 읽기 전용으로 함께 마운트할 수 없습니다.")
+                unknown_labels = set(request.assignment_labels) - set(workspace_keys) - set(read_only_keys)
                 if unknown_labels:
                     raise HTTPException(status_code=400, detail="assignment_labels에 알 수 없는 workspace_key가 있습니다.")
                 workspace = get_nfs_workspace_path() / f"{class_div}-{request.student_num}"
@@ -2939,9 +3413,36 @@ async def deploy_resources(
                         workspace,
                         workspace_key,
                         request.assignment_labels.get(workspace_key),
+                        read_only=False,
                     )
-                remove_stale_assignment_workspace_descriptors(workspace, workspace_keys)
+                for workspace_key in read_only_keys:
+                    assignment_path = workspace / workspace_key
+                    reject_symlink_path(workspace, assignment_path)
+                    # Never create or chown a closed assignment. Creating it would hide a
+                    # legacy final archive from restore/archive and make reopen fail.
+                    if assignment_path.is_dir():
+                        mounted_read_only_keys.append(workspace_key)
+                    else:
+                        ensure_read_only_placeholder(workspace)
+                        placeholder_read_only_keys.append(workspace_key)
+                    write_assignment_workspace_descriptor(
+                        workspace,
+                        workspace_key,
+                        request.assignment_labels.get(workspace_key),
+                        read_only=True,
+                    )
+                remove_stale_assignment_workspace_descriptors(workspace, [*workspace_keys, *read_only_keys])
                 write_general_workspace_descriptor(workspace, request.workspace_display_name)
+            elif request.session_kind == "INSPECTOR":
+                student_dir = get_nfs_workspace_path() / f"{class_div}-{request.student_num}"
+                reject_symlink_path(student_dir.parent, student_dir)
+                if not student_dir.is_dir():
+                    raise HTTPException(status_code=409, detail="학생 작업공간이 없어 과제를 열람할 수 없습니다.")
+                inspected = student_dir / validate_assignment_workspace_key(request.assignment_workspace_key or "")
+                reject_symlink_path(student_dir, inspected)
+                if not inspected.is_dir():
+                    ensure_read_only_placeholder(student_dir)
+                    assignment_placeholder = True
             ensure_code_server_config(core_v1_api, namespace)
 
             deployment_msg = create_deployment(
@@ -2966,6 +3467,9 @@ async def deploy_resources(
                 request.mount_hash,
                 request.session_kind,
                 request.read_only_workspace,
+                mounted_read_only_keys,
+                placeholder_read_only_keys,
+                assignment_placeholder,
             )
             service_msg = create_service(
                 core_v1_api,
@@ -3259,7 +3763,7 @@ async def provision_assignment_workspace(
         "provision-assignment",
         operation_fingerprint("provision-assignment", request),
         provision,
-        bounded=batch_protocol == "1",
+        bounded=batch_protocol_version(batch_protocol) in ("1", "2"),
     )
     return {"workspace_key": workspace_key, **result}
 
@@ -3338,45 +3842,37 @@ async def distribute_starter_artifact(
         "distribute-starter",
         operation_fingerprint("distribute-starter", request),
         distribute,
-        bounded=batch_protocol == "1",
+        bounded=batch_protocol_version(batch_protocol) in ("1", "2"),
     )
     return {"workspace_key": workspace_key, **result}
 
 
-@app.post("/api/workspace/assignments/archive")
-async def archive_assignment_workspace(
-    request: AssignmentArchiveRequest,
-    idempotency_key: str = Header(..., alias="Idempotency-Key", min_length=16, max_length=64),
-    token_payload: dict = Depends(require_service_scope("workspace:write", "workspace")),
-    batch_protocol: Optional[str] = Header(default=None, alias="X-Workspace-Batch-Protocol"),
-):
-    namespace = resolve_namespace(request.namespace)
-    verify_course_namespace(client.CoreV1Api(), namespace, request.course_id)
-    apps_api = client.AppsV1Api()
-    core_api = client.CoreV1Api()
-    for name in request.deployments:
-        delete_deployment(apps_api, namespace, name)
-    for name in request.services:
-        delete_service(core_api, namespace, name)
-    if not wait_for_jcodes_deleted(apps_api, core_api, namespace, request.deployments):
-        raise HTTPException(status_code=503, detail="과제 JCode 종료 확인 시간이 초과되었습니다.")
+def archive_assignment_worker(
+    request: AssignmentArchiveRequest, namespace: str, idempotency_key: str
+) -> Callable[[Path], dict]:
     workspace_key = validate_assignment_workspace_key(request.workspace_key)
     archive_root = get_workspace_archive_root()
     archive_root.mkdir(parents=True, exist_ok=True)
     class_div = namespace[len(COURSE_NAMESPACE_PREFIX):]
+
     def archive(student_dir: Path) -> dict[str, int]:
-        source = student_dir / workspace_key
+        workspace_source = student_dir / workspace_key
+        source = workspace_source
         final_source = resolve_below(
             archive_root, f"final/{class_div}/{student_dir.name}/{workspace_key}"
         )
-        if not source.exists() and final_source.exists():
-            source = final_source
         destination = resolve_below(archive_root, f"{class_div}/{student_dir.name}/{workspace_key}")
+        if not workspace_source.exists():
+            # Leftover of a move interrupted after its archive was published.
+            workspace_copy.remove_moved_leftovers(workspace_source)
+            if destination.exists():
+                remove_assignment_workspace_descriptor(student_dir, workspace_key)
+                return {"archived": 0}
+            if final_source.exists():
+                source = final_source
         if not source.exists():
             remove_assignment_workspace_descriptor(student_dir, workspace_key)
             return {"archived": 0}
-        if destination.exists():
-            raise HTTPException(status_code=409, detail=f"보관 경로가 이미 존재합니다: {student_dir.name}")
         write_system_mutation_marker(
             student_dir / workspace_key,
             "in_progress",
@@ -3393,6 +3889,7 @@ async def archive_assignment_workspace(
                     "workspace_key": workspace_key,
                     "retention_days": request.retention_days,
                     "archived_at": int(time.time()),
+                    "operation_key": idempotency_key,
                 },
             )
             archive_completed = True
@@ -3406,15 +3903,7 @@ async def archive_assignment_workspace(
         remove_assignment_workspace_descriptor(student_dir, workspace_key)
         return {"archived": 1}
 
-    result = process_workspace_batch(
-        namespace,
-        idempotency_key,
-        "archive-assignment",
-        operation_fingerprint("archive-assignment", request),
-        archive,
-        bounded=batch_protocol == "1",
-    )
-    return {"workspace_key": workspace_key, **result}
+    return archive
 
 
 def move_assignment_between_workspace_and_final_archive(
@@ -3427,6 +3916,7 @@ def move_assignment_between_workspace_and_final_archive(
     display_name: Optional[str] = None,
     finalization_generation: int = 1,
     student_directories: Optional[list[Path]] = None,
+    retain_descriptors: bool = False,
 ) -> int:
     class_div = namespace[len(COURSE_NAMESPACE_PREFIX):]
     archive_root = get_workspace_archive_root()
@@ -3450,7 +3940,8 @@ def move_assignment_between_workspace_and_final_archive(
                         status_code=409,
                         detail=f"최종본 없이 Workspace만 남아 있습니다: {student_dir.name}",
                     )
-                remove_assignment_workspace_descriptor(student_dir, workspace_key)
+                if not retain_descriptors and not read_assignment_descriptor_read_only(student_dir, workspace_key):
+                    remove_assignment_workspace_descriptor(student_dir, workspace_key)
                 continue
             if restore:
                 destination.mkdir(parents=True, exist_ok=True)
@@ -3462,9 +3953,7 @@ def move_assignment_between_workspace_and_final_archive(
         if restore:
             if destination.exists():
                 continue
-            shutil.copytree(source, destination, symlinks=True)
-            (destination / ".retention.json").unlink(missing_ok=True)
-            chown_tree(destination)
+            restore_directory_from_archive(source, destination)
         else:
             copied = copy_directory_immutable(
                 source,
@@ -3477,32 +3966,22 @@ def move_assignment_between_workspace_and_final_archive(
                 },
             )
             if not copied:
-                remove_assignment_workspace_descriptor(student_dir, workspace_key)
+                if not retain_descriptors and not read_assignment_descriptor_read_only(student_dir, workspace_key):
+                    remove_assignment_workspace_descriptor(student_dir, workspace_key)
                 continue
-        if not restore:
+        # A read-only descriptor was written by a policy deploy that keeps this closed
+        # assignment visible; only that reconciler may remove it.
+        if not restore and not retain_descriptors and not read_assignment_descriptor_read_only(student_dir, workspace_key):
             remove_assignment_workspace_descriptor(student_dir, workspace_key)
         moved += 1
     return moved
 
 
-@app.post("/api/workspace/assignments/finalize")
-async def finalize_assignment_workspace(
-    request: AssignmentArchiveRequest,
-    idempotency_key: str = Header(..., alias="Idempotency-Key", min_length=16, max_length=64),
-    token_payload: dict = Depends(require_service_scope("workspace:write", "workspace")),
-    batch_protocol: Optional[str] = Header(default=None, alias="X-Workspace-Batch-Protocol"),
-):
-    namespace = resolve_namespace(request.namespace)
-    verify_course_namespace(client.CoreV1Api(), namespace, request.course_id)
-    apps_api = client.AppsV1Api()
-    core_api = client.CoreV1Api()
-    for name in request.deployments:
-        delete_deployment(apps_api, namespace, name)
-    for name in request.services:
-        delete_service(core_api, namespace, name)
-    if not wait_for_jcodes_deleted(apps_api, core_api, namespace, request.deployments):
-        raise HTTPException(status_code=503, detail="과제 JCode 종료 확인 시간이 초과되었습니다.")
+def finalize_assignment_worker(
+    request: AssignmentArchiveRequest, namespace: str, idempotency_key: str
+) -> Callable[[Path], dict]:
     workspace_key = validate_assignment_workspace_key(request.workspace_key)
+
     def finalize(student_dir: Path) -> dict[str, int]:
         moved = move_assignment_between_workspace_and_final_archive(
             namespace,
@@ -3511,33 +3990,16 @@ async def finalize_assignment_workspace(
             restore=False,
             finalization_generation=request.finalization_generation,
             student_directories=[student_dir],
+            retain_descriptors=request.retain_workspace_descriptors,
         )
         return {"moved": moved}
 
-    result = process_workspace_batch(
-        namespace,
-        idempotency_key,
-        "finalize-assignment",
-        operation_fingerprint("finalize-assignment", request),
-        finalize,
-        bounded=batch_protocol == "1",
-    )
-    return {
-        "finalized": result["completed"],
-        "workspace_key": workspace_key,
-        **result,
-    }
+    return finalize
 
 
-@app.post("/api/workspace/assignments/restore")
-async def restore_assignment_workspace(
-    request: AssignmentArchiveRequest,
-    idempotency_key: str = Header(..., alias="Idempotency-Key", min_length=16, max_length=64),
-    token_payload: dict = Depends(require_service_scope("workspace:write", "workspace")),
-    batch_protocol: Optional[str] = Header(default=None, alias="X-Workspace-Batch-Protocol"),
-):
-    namespace = resolve_namespace(request.namespace)
-    verify_course_namespace(client.CoreV1Api(), namespace, request.course_id)
+def restore_assignment_worker(
+    request: AssignmentArchiveRequest, namespace: str, idempotency_key: str
+) -> Callable[[Path], dict]:
     workspace_key = validate_assignment_workspace_key(request.workspace_key)
     starter_artifact = None
     if request.starter_artifact_key or request.starter_checksum:
@@ -3579,19 +4041,132 @@ async def restore_assignment_workspace(
             )
         return {"moved": moved}
 
-    result = process_workspace_batch(
+    return restore
+
+
+WORKSPACE_BATCH_OPERATIONS = {
+    "archive-assignment": (AssignmentArchiveRequest, archive_assignment_worker),
+    "finalize-assignment": (AssignmentArchiveRequest, finalize_assignment_worker),
+    "restore-assignment": (AssignmentArchiveRequest, restore_assignment_worker),
+}
+
+
+def stop_assignment_jcodes(namespace: str, request: AssignmentArchiveRequest) -> None:
+    apps_api = client.AppsV1Api()
+    core_api = client.CoreV1Api()
+    for name in request.deployments:
+        delete_deployment(apps_api, namespace, name)
+    for name in request.services:
+        delete_service(core_api, namespace, name)
+    if not wait_for_jcodes_deleted(apps_api, core_api, namespace, request.deployments):
+        raise HTTPException(status_code=503, detail="과제 JCode 종료 확인 시간이 초과되었습니다.")
+
+
+def batch_protocol_version(value) -> Optional[str]:
+    return value if isinstance(value, str) else None
+
+
+def run_workspace_batch_endpoint(
+    operation: str,
+    request: AssignmentArchiveRequest,
+    idempotency_key: str,
+    batch_protocol: Optional[str],
+    stop_jcodes: bool,
+) -> dict:
+    """Run a course-wide workspace operation inline or, with protocol 2, as a queued Job.
+
+    Protocol 2 answers at once: the IDE shutdown happens in this request (so a
+    deadline closes access immediately) and the copy waits for a queue slot.
+    """
+    namespace = resolve_namespace(request.namespace)
+    verify_course_namespace(client.CoreV1Api(), namespace, request.course_id)
+    _, build_worker = WORKSPACE_BATCH_OPERATIONS[operation]
+    fingerprint = operation_fingerprint(operation, request)
+    protocol = batch_protocol_version(batch_protocol)
+
+    def prepare() -> Callable[[Path], dict]:
+        worker = build_worker(request, namespace, idempotency_key)  # validates the request
+        if stop_jcodes:
+            stop_assignment_jcodes(namespace, request)
+        return worker
+
+    if protocol == "2" and workspace_jobs.enabled_for(namespace):
+        return workspace_jobs.submit_or_poll(
+            operation,
+            idempotency_key,
+            fingerprint,
+            namespace,
+            request.model_dump(mode="json"),
+            prepare,
+        )
+    return process_workspace_batch(
         namespace,
         idempotency_key,
-        "restore-assignment",
-        operation_fingerprint("restore-assignment", request),
-        restore,
-        bounded=batch_protocol == "1",
+        operation,
+        fingerprint,
+        prepare(),
+        bounded=protocol in ("1", "2"),
     )
-    return {
-        "restored": result["completed"],
-        "workspace_key": workspace_key,
-        **result,
-    }
+
+
+def run_workspace_operation(spec: dict, progress: WorkspaceProgress, should_stop: Callable[[], bool]) -> dict:
+    """Entry point of a workspace Job: the NFS part of an operation, without batch limits."""
+    operation = spec["operation"]
+    namespace = spec["namespace"]
+    if operation == "archive-student":
+        request = StudentArchiveRequest(**spec["request"])
+        return move_student_workspace_to_archive(request, namespace, spec["operation_key"], progress)
+    model, build_worker = WORKSPACE_BATCH_OPERATIONS[operation]
+    request = model(**spec["request"])
+    return process_workspace_batch(
+        namespace,
+        spec["operation_key"],
+        operation,
+        spec["fingerprint"],
+        build_worker(request, namespace, spec["operation_key"]),
+        bounded=False,
+        progress=progress,
+        should_stop=should_stop,
+    )
+
+
+@app.post("/api/workspace/assignments/archive")
+def archive_assignment_workspace(
+    request: AssignmentArchiveRequest,
+    idempotency_key: str = Header(..., alias="Idempotency-Key", min_length=16, max_length=64),
+    token_payload: dict = Depends(require_service_scope("workspace:write", "workspace")),
+    batch_protocol: Optional[str] = Header(default=None, alias="X-Workspace-Batch-Protocol"),
+):
+    result = run_workspace_batch_endpoint(
+        "archive-assignment", request, idempotency_key, batch_protocol, stop_jcodes=True
+    )
+    return {"workspace_key": request.workspace_key, **result}
+
+
+@app.post("/api/workspace/assignments/finalize")
+def finalize_assignment_workspace(
+    request: AssignmentArchiveRequest,
+    idempotency_key: str = Header(..., alias="Idempotency-Key", min_length=16, max_length=64),
+    token_payload: dict = Depends(require_service_scope("workspace:write", "workspace")),
+    batch_protocol: Optional[str] = Header(default=None, alias="X-Workspace-Batch-Protocol"),
+):
+    result = run_workspace_batch_endpoint(
+        "finalize-assignment", request, idempotency_key, batch_protocol, stop_jcodes=True
+    )
+    return {"finalized": result["completed"], "workspace_key": request.workspace_key, **result}
+
+
+@app.post("/api/workspace/assignments/restore")
+def restore_assignment_workspace(
+    request: AssignmentArchiveRequest,
+    idempotency_key: str = Header(..., alias="Idempotency-Key", min_length=16, max_length=64),
+    token_payload: dict = Depends(require_service_scope("workspace:write", "workspace")),
+    batch_protocol: Optional[str] = Header(default=None, alias="X-Workspace-Batch-Protocol"),
+):
+    result = run_workspace_batch_endpoint(
+        "restore-assignment", request, idempotency_key, batch_protocol, stop_jcodes=False
+    )
+    return {"restored": result["completed"], "workspace_key": request.workspace_key, **result}
 
 
 @app.post("/api/workspace/students/provision")
@@ -3642,34 +4217,68 @@ async def provision_student_workspace(
     return {"ready": True, "workspace": workspace.name, "starter_artifacts": applied}
 
 
-@app.post("/api/workspace/students/archive")
-async def archive_student_workspace(
-    request: StudentArchiveRequest,
-    idempotency_key: str = Header(..., alias="Idempotency-Key", min_length=16, max_length=64),
-    token_payload: dict = Depends(require_service_scope("workspace:write", "workspace")),
-):
-    namespace = resolve_namespace(request.namespace)
+def student_archive_paths(request: StudentArchiveRequest, namespace: str) -> tuple:
     if not re.fullmatch(r"[0-9]{1,20}", request.student_num):
         raise HTTPException(status_code=400, detail="student_num 형식이 올바르지 않습니다.")
     if not re.fullmatch(r"[0-9a-f-]{36}", request.archive_key):
         raise HTTPException(status_code=400, detail="archive_key 형식이 올바르지 않습니다.")
-
     class_div = namespace[len(COURSE_NAMESPACE_PREFIX):]
     source = get_nfs_workspace_path() / f"{class_div}-{request.student_num}"
     destination = resolve_below(
         get_workspace_archive_root(),
         f"memberships/{class_div}/{request.student_num}/{request.archive_key}",
     )
+    return source, destination
+
+
+def stop_student_jcodes(request: StudentArchiveRequest, namespace: str, source: Path) -> Optional[dict]:
+    """Shut down the student's IDEs; return a final answer when the namespace now belongs to another course."""
     core_api = client.CoreV1Api()
     try:
         existing_namespace = core_api.read_namespace(name=namespace)
-        namespace_exists = True
     except ApiException as error:
         if error.status != 404:
             raise
-        namespace_exists = False
+        return None
+    annotations = existing_namespace.metadata.annotations or {}
+    labels = existing_namespace.metadata.labels or {}
+    recorded_course_id = annotations.get("jcode.io/course-id") or labels.get("jcode.io/course-id")
+    if recorded_course_id and recorded_course_id != str(request.course_id):
+        if source.exists():
+            raise HTTPException(
+                status_code=409,
+                detail="Namespace가 다른 강의에 재사용되었고 동일한 Workspace 경로가 존재합니다.",
+            )
+        return {
+            "archived": True,
+            "archive_key": request.archive_key,
+            "namespace_reused": True,
+            "completed": True,
+        }
+    verify_course_namespace(core_api, namespace, request.course_id)
+    apps_api = client.AppsV1Api()
+    for name in request.deployments:
+        delete_deployment(apps_api, namespace, name)
+    for name in request.services:
+        delete_service(core_api, namespace, name)
+    if not wait_for_jcodes_deleted(apps_api, core_api, namespace, request.deployments):
+        raise HTTPException(status_code=503, detail="사용자 JCode 종료 확인 시간이 초과되었습니다.")
+    return None
 
-    with student_workspace_lock(source.name):
+
+def move_student_workspace_to_archive(
+    request: StudentArchiveRequest,
+    namespace: str,
+    idempotency_key: str,
+    progress: Optional[WorkspaceProgress] = None,
+    stop_jcodes: bool = False,
+) -> dict:
+    source, destination = student_archive_paths(request, namespace)
+    with student_workspace_lock(source.name, progress) as fence:
+        if stop_jcodes:
+            answer = stop_student_jcodes(request, namespace, source)
+            if answer is not None:
+                return answer
         assignment_targets = [] if not source.is_dir() else [
             child
             for child in source.iterdir()
@@ -3677,37 +4286,18 @@ async def archive_student_workspace(
             and not child.is_symlink()
             and re.fullmatch(r"assignment-[1-9][0-9]*", child.name)
         ]
-        if namespace_exists:
-            annotations = existing_namespace.metadata.annotations or {}
-            labels = existing_namespace.metadata.labels or {}
-            recorded_course_id = annotations.get("jcode.io/course-id") or labels.get("jcode.io/course-id")
-            if recorded_course_id and recorded_course_id != str(request.course_id):
-                if source.exists():
-                    raise HTTPException(
-                        status_code=409,
-                        detail="Namespace가 다른 강의에 재사용되었고 동일한 Workspace 경로가 존재합니다.",
-                    )
-                return {
-                    "archived": True,
-                    "archive_key": request.archive_key,
-                    "namespace_reused": True,
-                }
-            verify_course_namespace(core_api, namespace, request.course_id)
-            apps_api = client.AppsV1Api()
-            for name in request.deployments:
-                delete_deployment(apps_api, namespace, name)
-            for name in request.services:
-                delete_service(core_api, namespace, name)
-            if not wait_for_jcodes_deleted(apps_api, core_api, namespace, request.deployments):
-                raise HTTPException(status_code=503, detail="사용자 JCode 종료 확인 시간이 초과되었습니다.")
-        if source.exists() and destination.exists():
-            raise HTTPException(status_code=409, detail="학생 Workspace 원본과 보관본이 함께 존재합니다.")
+        if not source.exists():
+            workspace_copy.remove_moved_leftovers(source)
         if source.exists():
             for target in assignment_targets:
                 write_system_mutation_marker(
                     target, "in_progress", "membership-archive", idempotency_key
                 )
             archive_completed = False
+            tokens = []
+            if progress is not None:
+                tokens.append((workspace_copy.PROGRESS, workspace_copy.PROGRESS.set(progress.advance)))
+            tokens.append((workspace_copy.FENCE, workspace_copy.FENCE.set(fence)))
             try:
                 move_directory_safely(
                     source,
@@ -3721,6 +4311,8 @@ async def archive_student_workspace(
                 )
                 archive_completed = True
             finally:
+                for variable, token in reversed(tokens):
+                    variable.reset(token)
                 for target in assignment_targets:
                     write_system_mutation_marker(
                         target,
@@ -3728,7 +4320,53 @@ async def archive_student_workspace(
                         "membership-archive",
                         idempotency_key,
                     )
-    return {"archived": True, "archive_key": request.archive_key}
+    return {"archived": True, "archive_key": request.archive_key, "completed": True}
+
+
+def archive_student_workspace_sync(
+    request: StudentArchiveRequest, idempotency_key: str, batch_protocol: Optional[str]
+) -> dict:
+    namespace = resolve_namespace(request.namespace)
+    source, _ = student_archive_paths(request, namespace)
+    if batch_protocol == "2" and workspace_jobs.enabled_for(namespace):
+        early: dict = {}
+
+        def prepare() -> None:
+            answer = stop_student_jcodes(request, namespace, source)
+            if answer is not None:
+                early.update(answer)
+                raise _StudentArchiveAnswered()
+
+        try:
+            result = workspace_jobs.submit_or_poll(
+                "archive-student",
+                idempotency_key,
+                operation_fingerprint("archive-student", request),
+                namespace,
+                request.model_dump(mode="json"),
+                prepare,
+            )
+        except _StudentArchiveAnswered:
+            return {**early, "completed": True}
+        return {"archived": bool(result.get("completed")), "archive_key": request.archive_key, **result}
+    return move_student_workspace_to_archive(request, namespace, idempotency_key, stop_jcodes=True)
+
+
+class _StudentArchiveAnswered(Exception):
+    pass
+
+
+@app.post("/api/workspace/students/archive")
+async def archive_student_workspace(
+    request: StudentArchiveRequest,
+    idempotency_key: str = Header(..., alias="Idempotency-Key", min_length=16, max_length=64),
+    token_payload: dict = Depends(require_service_scope("workspace:write", "workspace")),
+    batch_protocol: Optional[str] = Header(default=None, alias="X-Workspace-Batch-Protocol"),
+):
+    # The move can take minutes on NFS; keep it off the event loop.
+    return await run_in_threadpool(
+        archive_student_workspace_sync, request, idempotency_key, batch_protocol_version(batch_protocol)
+    )
 
 
 @app.post("/api/workspace/smoke")

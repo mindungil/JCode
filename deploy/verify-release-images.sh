@@ -74,7 +74,7 @@ verify_cronjob_image() {
 registry="$harbor_registry/jdevops"
 verify_workload deployment "$jcode_namespace" jcode-bootstrap bootstrap "$registry/jcode-generator" "$(digest_for generator)"
 verify_workload deployment "$jcode_namespace" jcode-generator jcode-generator "$registry/jcode-generator" "$(digest_for generator)"
-verify_cronjob_image "$jcode_namespace" jcode-archive-cleanup cleanup "$registry/jcode-generator" "$(digest_for generator)"
+verify_workload deployment "$jcode_namespace" jcode-workspace-dispatcher dispatcher "$registry/jcode-generator" "$(digest_for generator)"
 verify_workload deployment "$jcode_namespace" jcode-router jcode-router "$registry/jcode-router" "$(digest_for router)"
 verify_workload deployment "$jcode_namespace" squid-exporter squid-exporter "$registry/squid-exporter" "$(digest_for squid_exporter)"
 verify_workload deployment "$watcher_namespace" watcher-backend watcher-backend "$registry/watcher-backend" "$(digest_for watcher_backend)"

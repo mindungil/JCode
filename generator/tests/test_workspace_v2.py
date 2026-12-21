@@ -487,6 +487,7 @@ def test_student_archive_does_not_touch_a_reused_namespace(generator, monkeypatc
         "archived": True,
         "archive_key": request.archive_key,
         "namespace_reused": True,
+        "completed": True,
     }
 
 

@@ -1,0 +1,151 @@
+# Workspace job queue (generator/workspace_jobs.py).
+# Heavy NFS copies (final archive, course-end archive, restore, membership archive)
+# run as suspended Jobs; the dispatcher releases them one at a time (WORKSPACE_JOB_SLOTS).
+# Job labels follow Kueue's, so Kueue can replace the dispatcher on Kubernetes >= 1.34.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: jcode-workspace-job
+  namespace: watcher
+# Job pods only touch NFS; they get no API token.
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: jcode-workspace-job-submitter
+  namespace: watcher
+rules:
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["create", "get", "list", "watch", "delete"]
+  # own pod (Job template: image, volumes) and Job pods (termination messages)
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: jcode-workspace-job-submitter
+  namespace: watcher
+subjects:
+  - kind: ServiceAccount
+    name: jcode-workspace-v2
+    namespace: watcher
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: jcode-workspace-job-submitter
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: jcode-workspace-dispatcher
+  namespace: watcher
+automountServiceAccountToken: true
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: jcode-workspace-dispatcher
+  namespace: watcher
+rules:
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["get", "list", "watch", "patch"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["create"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    resourceNames: ["jcode-workspace-dispatcher"]
+    verbs: ["get", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: jcode-workspace-dispatcher
+  namespace: watcher
+subjects:
+  - kind: ServiceAccount
+    name: jcode-workspace-dispatcher
+    namespace: watcher
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: jcode-workspace-dispatcher
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: jcode-workspace-dispatcher
+  namespace: watcher
+  labels:
+    app: jcode-workspace-dispatcher
+spec:
+  replicas: 1
+  # A Lease keeps a second copy from admitting Jobs during a rollout.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: jcode-workspace-dispatcher
+  template:
+    metadata:
+      labels:
+        app: jcode-workspace-dispatcher
+    spec:
+      serviceAccountName: jcode-workspace-dispatcher
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      imagePullSecrets:
+      - name: watcher-harbor-registry-secret
+      containers:
+      - name: dispatcher
+        image: harbor.jedutools.io/jdevops/jcode-generator:REPLACE_WITH_COMMIT_SHA
+        imagePullPolicy: IfNotPresent
+        command: ["python", "-m", "workspace_jobs", "dispatch"]
+        env:
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        - name: WORKSPACE_JOB_SLOTS
+          value: "1"
+        - name: OTEL_SERVICE_NAME
+          value: jcode-workspace-dispatcher
+        - name: OTEL_EXPORTER_OTLP_ENDPOINT
+          value: http://alloy.logging.svc.cluster.local:4318
+        - name: OTEL_RESOURCE_ATTRIBUTES
+          value: deployment.environment.name=prod
+        livenessProbe:
+          exec:
+            command:
+            - python
+            - -c
+            - "import os,sys,time; sys.exit(time.time() - os.path.getmtime('/tmp/dispatcher-alive') > 120)"
+          initialDelaySeconds: 60
+          periodSeconds: 30
+        resources:
+          requests:
+            cpu: 10m
+            memory: 96Mi
+          limits:
+            memory: 256Mi
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 1000
+          runAsGroup: 1000
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: ["ALL"]
+        volumeMounts:
+        - name: tmp
+          mountPath: /tmp
+      volumes:
+      - name: tmp
+        emptyDir:
+          sizeLimit: 16Mi
