@@ -1,0 +1,42 @@
+apiVersion: barmancloud.cnpg.io/v1
+kind: ObjectStore
+metadata:
+  name: seaweedfs
+spec:
+  retentionPolicy: 2d
+  configuration:
+    destinationPath: s3://cnpg/
+    endpointURL: http://10.0.0.130:3900
+    s3AddressingStyle: path
+    s3Credentials:
+      accessKeyId:
+        name: cnpg-s3
+        key: ACCESS_KEY_ID
+      secretAccessKey:
+        name: cnpg-s3
+        key: ACCESS_SECRET_KEY
+      region:
+        name: cnpg-s3
+        key: REGION
+    data:
+      compression: gzip
+      jobs: 2
+    wal:
+      compression: gzip
+      maxParallel: 2
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: ScheduledBackup
+metadata:
+  name: watcher-postgres-daily
+spec:
+  # 19:00 UTC = 04:00 KST, after the 03:00 Longhorn backups
+  schedule: "0 0 19 * * *"
+  immediate: true
+  backupOwnerReference: self
+  method: plugin
+  pluginConfiguration:
+    name: barman-cloud.cloudnative-pg.io
+  cluster:
+    name: watcher-postgres
+  target: primary

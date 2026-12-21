@@ -15,6 +15,10 @@ directory. Never commit their values.
 - `jcode-router-secret`: Router JWT keys and `REDIS_PASSWORD`
 - `jcode-redis-secret`: `REDIS_PASSWORD`
 - `watcher-harbor-registry-secret`: Harbor pull credentials
+- `cnpg-s3`: `ACCESS_KEY_ID`, `ACCESS_SECRET_KEY` and `REGION` for the `cnpg`
+  bucket on the backup VM (10.0.0.130)
+- `mariadb-backup-s3`: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `ENDPOINT`,
+  `REGION` and `BUCKET` for the `mariadb` bucket on the backup VM
 
 `jcode-redis-secret/REDIS_PASSWORD` and the Backend/Router Redis password must
 contain the same value.
@@ -29,7 +33,8 @@ contain the same value.
   Router must both be built from revisions that support the
   `REDIS_SENTINEL_MASTER` and `REDIS_SENTINEL_NODES` settings.
 - Do not recreate the legacy `redis` Deployment or `redis-data` PVC after the
-  HA cutover. Retain that PVC only as a temporary rollback copy.
+  HA cutover. The `redis-data` volume was deleted on 2026-12-15; its Longhorn
+  backup `retire-20261215-cc22652a` is kept until 2027-01-15.
 
 ## Restore order
 
@@ -58,9 +63,19 @@ contain the same value.
 
 The NFS server addresses in `configmaps.yaml` document the captured live state.
 The refresh command is mandatory after a volume or share-manager recreation.
-CloudNativePG must be installed before applying `watcher-postgres.yaml`. On a
-fresh cluster, restore the Watcher database from backup instead of treating the
-empty `initdb` database as recovered data.
+CloudNativePG (1.30 or later), cert-manager and the Barman Cloud plugin
+(`barman-cloud.cloudnative-pg.io`) must be installed before applying
+`watcher-postgres.yaml` and `watcher-postgres-backup.yaml`. The plugin archives
+WAL continuously and takes a base backup daily at 04:00 KST into `s3://cnpg/`,
+keeping 2 days. On a fresh cluster, restore the Watcher database from that
+backup instead of treating the empty `initdb` database as recovered data.
+
+The JCode main database (MariaDB at 10.0.0.234, schema `jcode`) lives outside
+the cluster. `mariadb-backup.yaml` dumps it hourly with `mariadb-dump
+--single-transaction` into `s3://mariadb/hourly/` (kept 7 days; the 03:20 dump
+is also kept 35 days under `daily/`). The dump does not include MariaDB users
+and grants. To restore, create the application user, then load the newest dump:
+`zcat jcode-<time>.sql.gz | mariadb -u root -p`.
 
 After restoration, verify both PostgreSQL instances are ready, all three
 Sentinels report the same primary, and each Sentinel reports one replica and two
