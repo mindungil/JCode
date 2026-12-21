@@ -1,6 +1,7 @@
 const express = require('express');
 const jwt = require('jsonwebtoken');
 const { createProxyMiddleware } = require('http-proxy-middleware');
+const { closeUpstreamWithClient } = require('./ws-tunnel');
 const cookieParser = require('cookie-parser');
 const cors = require('cors');
 const redis = require('redis');
@@ -334,6 +335,10 @@ const resolveTargetUrlMiddleware = async (req, res, next) => {
 
 const proxy = createProxyMiddleware({
   changeOrigin: true,
+  on: {
+    // The socket policy and expiry timers close IDE tunnels with socket.destroy(); close code-server's side too.
+    proxyReqWs: (proxyReq, req, socket) => closeUpstreamWithClient(proxyReq, socket),
+  },
   pathRewrite: (path, req) => {
     const newPath = stripProxyPrefix(path);
     console.log(`Proxying request => target: ${req.vncTargetUrl || req.wsTargetUrl || req.targetUrl}, path: ${newPath}`);
