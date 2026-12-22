@@ -1,6 +1,5 @@
 import asyncio
 import json
-import os
 from types import SimpleNamespace
 
 import pytest
@@ -401,7 +400,6 @@ def test_nfs_mount_requires_workspace_directory(generator, monkeypatch, tmp_path
 def test_smoke_workspace_paths_are_prepared_and_removed(generator, monkeypatch, tmp_path):
     (tmp_path / "workspace").mkdir()
     monkeypatch.setattr(generator, "NFS_MOUNT_PATH", str(tmp_path))
-    monkeypatch.setattr(os, "chown", lambda *_: None)
     file_path = "workspace/release-smoke/jcode-release-123-smoke"
     student_num = "release-smoke-123"
 
@@ -428,7 +426,6 @@ def test_workspace_extensions_directory_is_a_safe_single_segment(generator, monk
 def test_workspace_extension_is_prepared_lazily_for_existing_members(generator, monkeypatch, tmp_path):
     (tmp_path / "workspace").mkdir()
     monkeypatch.setattr(generator, "NFS_MOUNT_PATH", str(tmp_path))
-    monkeypatch.setattr(os, "chown", lambda *_: None)
 
     path = generator.prepare_workspace_extension("20260001")
 

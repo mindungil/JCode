@@ -31,9 +31,6 @@ def course(generator, monkeypatch, tmp_path, students=("20260001", "20260002", "
     monkeypatch.setattr(generator, "COURSE_NAMESPACE_PREFIX", "jcode-")
     monkeypatch.setattr(generator, "get_workspace_archive_root", lambda: tmp_path / "archive")
     monkeypatch.setenv("NFS_MOUNT_PATH", str(tmp_path))
-    monkeypatch.setenv("WORKSPACE_ARCHIVE_FREE_MARGIN_BYTES", "0")
-    monkeypatch.setenv("WORKSPACE_ARCHIVE_FREE_MARGIN_RATIO", "0")
-    monkeypatch.setattr(os, "chown", lambda *_args, **_kwargs: None)
     paths = []
     for number in students:
         assignment = tmp_path / "workspace" / f"os-1-{number}" / "assignment-7"
@@ -554,8 +551,6 @@ def test_cross_volume_move_keeps_student_files_and_removes_source(generator, mon
     (source / "answer.py").write_text("x", encoding="utf-8")
     destination = tmp_path / "archive" / "s1" / "assignment-1"
     _force_cross_volume(monkeypatch, generator, source)
-    monkeypatch.setenv("WORKSPACE_ARCHIVE_FREE_MARGIN_BYTES", "0")
-    monkeypatch.setenv("WORKSPACE_ARCHIVE_FREE_MARGIN_RATIO", "0")
 
     generator.move_directory_safely(source, destination, {"k": 1})
 
@@ -615,9 +610,6 @@ def test_restore_never_publishes_a_partial_workspace(generator, monkeypatch, tmp
     (source / "a.txt").write_text("a", encoding="utf-8")
     destination = tmp_path / "workspace" / "s1" / "assignment-1"
     destination.parent.mkdir(parents=True)
-    monkeypatch.setattr(os, "chown", lambda *_args, **_kwargs: None)
-    monkeypatch.setenv("WORKSPACE_ARCHIVE_FREE_MARGIN_BYTES", "0")
-    monkeypatch.setenv("WORKSPACE_ARCHIVE_FREE_MARGIN_RATIO", "0")
 
     def unreadable(*_args, **_kwargs):
         raise PermissionError(13, "Permission denied")
@@ -776,8 +768,6 @@ def test_moved_source_with_read_only_folders_is_fully_removed(generator, monkeyp
     (source / "locked").chmod(0o500)
     destination = tmp_path / "archive" / "s1" / "assignment-1"
     _force_cross_volume(monkeypatch, generator, source)
-    monkeypatch.setenv("WORKSPACE_ARCHIVE_FREE_MARGIN_BYTES", "0")
-    monkeypatch.setenv("WORKSPACE_ARCHIVE_FREE_MARGIN_RATIO", "0")
     try:
         generator.move_directory_safely(source, destination, {"k": 1})
         assert not source.exists() and not list(source.parent.iterdir())
