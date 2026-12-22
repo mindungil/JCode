@@ -79,7 +79,7 @@
    채운 것을 확인하고 `reconcile_workspace_dns.py --finalize-legacy`로 임시 정책을 제거합니다.
 6. Backend를 배포해 Flyway migration을 수행합니다. migration은 스키마와 논리
    데이터만 변환하며 외부 작업을 자동 등록하지 않습니다.
-7. Backend의 `k8s/assignment-path-backfill-job.yaml` 이미지를 같은 digest로 고정한 뒤 Job을 실행합니다. Production처럼 Namespace가 정리된 환경에서만 `missing-namespace=archive`를 명시합니다.
+7. Backend의 `k8s/assignment-path-backfill-job.yaml`(지금은 git 기록에만 있음) 이미지를 같은 digest로 고정한 뒤 Job을 실행합니다. Production처럼 Namespace가 정리된 환경에서만 `missing-namespace=archive`를 명시합니다.
 8. Job 완료 후 기존 과제의 `MIGRATE_ASSIGNMENT_PATH`와 `ARCHIVE_FINAL_SUBMISSION` operation이 모두 성공했는지 확인합니다.
 9. operation 완료 후 Frontend를 배포합니다.
 10. 신규 v3 profile 발급, 기존 세션 만료, 전 Workspace 레이블 및 NetworkPolicy
@@ -87,11 +87,13 @@
 
 Backfill Job은 활성 강의의 Namespace와 course-id 소유권을 Generator에서 확인합니다. 존재하는 활성 강의만 경로 전환 작업을 등록하고, 종료 강의 또는 명시적으로 archive를 선택한 누락 Namespace의 과제는 `ARCHIVED`로 전환합니다. 같은 Job을 다시 실행해도 operation은 중복 등록되지 않습니다.
 
+이 전환은 끝났습니다. 위에 나온 스크립트와 매니페스트(`reconcile_workspace_dns.py`, Backfill Job)는 `deploy/`, Backend `k8s/`와 함께 저장소에서 지웠고 git 기록에 남아 있습니다.
+
 환경 프로필 → 과제 식별자 → 스타터 원본 → 삭제·보관 순서는 바꾸지 않습니다.
 
 ## 소스와 클러스터의 경계
 
-GitHub에는 상태 모델, API 계약, migration, Generator 파일 처리, Deployment·NetworkPolicy·CronJob 원본을 둡니다. Kubernetes에는 PVC 실제 규격, StorageClass, 이미지 digest, NFS 주소, 자원 프로필 JSON, Secret을 둡니다.
+이 저장소에는 상태 모델, API 계약, migration, Generator 파일 처리 코드를 둡니다. Deployment, NetworkPolicy, CronJob, PVC, StorageClass, 이미지 digest, 자원 프로필 JSON 같은 클러스터 설정은 jcode-infra 저장소의 `gitops/`에 두고 Argo CD가 적용합니다. Secret 값은 클러스터에만 둡니다.
 
 필수 PVC 이름은 다음과 같습니다.
 
@@ -191,4 +193,4 @@ GitHub에는 상태 모델, API 계약, migration, Generator 파일 처리, Depl
 - 수백 명 동시 Redirect와 과제 전환 시 operation backlog, DB pool, Generator 처리율 확인
 - dev에서 확인한 Generator·Backend·Frontend digest를 production에 그대로 적용
 
-실제 PVC 용량, StorageClass, NFS endpoint, Secret과 환경별 digest는 이 저장소에 고정하지 않습니다. 배포 담당자는 위 검증을 전용 smoke 강의에서 수행하고 release manifest에 결과를 남겨야 합니다.
+실제 PVC 용량, StorageClass, 이미지 digest는 이 저장소가 아니라 jcode-infra에 있습니다. 배포 담당자는 위 검증을 전용 smoke 강의에서 수행합니다.
