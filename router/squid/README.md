@@ -1,6 +1,7 @@
 # Workspace proxy policy
 
-`squid_example.conf` is the template rendered by `../k8s/configure-squid.sh`.
+The deployed configuration is the `squid-config` ConfigMap in jcode-infra
+`gitops/jcode/squid.yaml`; change the policy there.
 Keep both destination and TLS-server-name lists in sync when updating providers.
 The policy is for JCode workspace traffic, not Bastion/node administration.
 
@@ -23,8 +24,8 @@ and activity on a student's own device are not universally prevented.
 
 ## TLS context and deployment
 
-Squid requires a TLS context for peek/splice. The configuration script creates
-`jcode-squid-peek-tls` only when absent; the base Router manifest mounts it.
+Squid requires a TLS context for peek/splice. The Secret `jcode-squid-peek-tls`
+is made by hand and kept out of git; the Router Deployment mounts it.
 This self-signed certificate has CA:FALSE. Do not install it in client trust
 stores. It is unrelated to HAProxy/domain certificates. Retain the Secret across
 deployments, rotate before its ten-year expiration, and roll the Router after
@@ -35,9 +36,9 @@ Denied AI CONNECTs terminate before peek, rather than using Squid's TLS error-pa
 generation. Plain HTTP requests to blocked providers return 403. Known HTTPS AI
 requests normally fail with an aborted CONNECT, not an upstream API response.
 
-For an existing installation, render/apply the ConfigMap using the configuration
-script, ensure the base Router TLS Secret mount is present, and roll the Router.
-The squid.conf mount uses subPath, so ConfigMap edits alone do not reload it.
+After a policy change is merged in jcode-infra, sync the jcode app in Argo CD and
+roll the Router. The squid.conf mount uses subPath, so ConfigMap edits alone do
+not reload it.
 Restarting only the Squid process inside an existing Pod retains its old subPath
 mount; recreate the Pod through a Deployment rollout instead.
 
