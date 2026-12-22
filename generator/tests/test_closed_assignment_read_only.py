@@ -1,6 +1,5 @@
 import asyncio
 import json
-import os
 from contextlib import nullcontext
 from types import SimpleNamespace
 
@@ -35,7 +34,6 @@ def deploy_request(generator, **overrides):
 @pytest.fixture()
 def deploy_env(generator, monkeypatch, tmp_path):
     captured = {}
-    monkeypatch.setattr(os, "chown", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(generator, "COURSE_NAMESPACE_PREFIX", "jcode-")
     monkeypatch.setattr(generator, "resolve_namespace", lambda namespace: namespace)
     monkeypatch.setattr(generator, "verify_course_namespace", lambda *_: None)
@@ -157,7 +155,6 @@ def test_read_only_assignments_are_only_for_course_sessions(generator, overrides
 def test_metadata_update_keeps_closed_assignment_read_only(generator, monkeypatch, tmp_path):
     student = tmp_path / "workspace" / "os-1-20260001"
     (student / "assignment-7").mkdir(parents=True)
-    monkeypatch.setattr(os, "chown", lambda *_args, **_kwargs: None)
 
     generator.write_assignment_workspace_descriptor(student, "assignment-7", "첫 과제", read_only=True)
     generator.write_assignment_workspace_descriptor(student, "assignment-7", "이름 바뀐 과제")
@@ -170,7 +167,6 @@ def test_metadata_update_keeps_closed_assignment_read_only(generator, monkeypatc
 def test_read_only_label_stays_within_descriptor_limit(generator, monkeypatch, tmp_path):
     student = tmp_path / "workspace" / "os-1-20260001"
     (student / "assignment-7").mkdir(parents=True)
-    monkeypatch.setattr(os, "chown", lambda *_args, **_kwargs: None)
     name = "가" * 50
 
     generator.write_assignment_workspace_descriptor(student, "assignment-7", name, read_only=True)
@@ -186,7 +182,6 @@ def test_finalization_can_retain_closed_assignment_descriptors(generator, monkey
     student = tmp_path / "workspace" / "os-1-20260001"
     (student / "assignment-7").mkdir(parents=True)
     (student / "assignment-7" / "answer.py").write_text("final", encoding="utf-8")
-    monkeypatch.setattr(os, "chown", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(generator, "NFS_MOUNT_PATH", str(tmp_path))
     monkeypatch.setattr(generator, "COURSE_NAMESPACE_PREFIX", "jcode-")
     monkeypatch.setattr(generator, "get_workspace_archive_root", lambda: tmp_path / "archive")
@@ -279,7 +274,6 @@ def test_read_only_assignment_mounts_are_not_given_to_init_container(generator, 
 def test_read_only_editor_pattern_follows_the_mount_path(generator, monkeypatch, tmp_path):
     student = tmp_path / "workspace" / "os-1-20260001"
     (student / "assignment-7").mkdir(parents=True)
-    monkeypatch.setattr(os, "chown", lambda *_args, **_kwargs: None)
     monkeypatch.setenv("WORKSPACE_ROOT", "/home/coder/project/course")
 
     generator.write_assignment_workspace_descriptor(student, "assignment-7", "첫 과제", read_only=True)

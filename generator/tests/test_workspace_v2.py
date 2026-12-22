@@ -177,7 +177,6 @@ def test_resource_profile_values_are_loaded_from_environment(generator, monkeypa
 
 
 def test_starter_distribution_preserves_or_replaces_student_files(generator, monkeypatch, tmp_path):
-    monkeypatch.setattr(os, "chown", lambda *_: None)
     artifact = tmp_path / "starter.zip"
     make_zip(artifact, {"main.py": "starter", "new.txt": "new"})
     target = tmp_path / "assignment-1"
@@ -196,7 +195,6 @@ def test_starter_distribution_preserves_or_replaces_student_files(generator, mon
 
 
 def test_starter_replace_retry_does_not_overwrite_new_student_work(generator, monkeypatch, tmp_path):
-    monkeypatch.setattr(os, "chown", lambda *_: None)
     artifact = tmp_path / "starter.zip"
     make_zip(artifact, {"main.py": "starter"})
     target = tmp_path / "assignment-1"
@@ -221,7 +219,6 @@ def test_starter_distribution_rejects_student_symlink(generator, monkeypatch, tm
     target_parent = tmp_path / "student"
     target_parent.mkdir()
     (target_parent / "assignment-1").symlink_to(outside, target_is_directory=True)
-    monkeypatch.setattr(os, "chown", lambda *_: None)
 
     with pytest.raises(generator.HTTPException, match="symlink"):
         generator.apply_starter_artifact(artifact, target_parent / "assignment-1", "PRESERVE_EXISTING")
@@ -251,7 +248,6 @@ def test_assignment_path_migration_is_idempotent_without_exposing_descriptor(gen
     monkeypatch.setattr(generator, "resolve_namespace", lambda value: value)
     monkeypatch.setattr(generator, "verify_course_namespace", lambda *_: None)
     monkeypatch.setattr(generator.client, "CoreV1Api", lambda: object())
-    monkeypatch.setattr(os, "chown", lambda *_: None)
     request = generator.AssignmentProvisionRequest(
         course_id=1,
         namespace="jcode-os-1",
@@ -291,7 +287,6 @@ def test_general_workspace_shows_user_and_named_assignments(generator, monkeypat
     (student / "hw2").mkdir()
     (student / "hw2" / "answer.c").write_text("int main(void) {}", encoding="utf-8")
     (student / "prac1").mkdir()
-    monkeypatch.setattr(os, "chown", lambda *_: None)
 
     generator.write_assignment_workspace_descriptor(student, "assignment-7", "자료구조 첫 과제")
     generator.write_assignment_workspace_descriptor(student, "assignment-9", "알고리즘 실습")
@@ -381,7 +376,6 @@ def test_workspace_batch_reprocesses_recreated_student_directory(generator, monk
     student.mkdir(parents=True)
     monkeypatch.setattr(generator, "NFS_MOUNT_PATH", str(tmp_path))
     monkeypatch.setattr(generator, "COURSE_NAMESPACE_PREFIX", "jcode-")
-    monkeypatch.setattr(os, "chown", lambda *_: None)
     processed = []
 
     def worker(student_dir):
@@ -520,7 +514,6 @@ def test_reopen_prepares_workspace_for_student_without_final_archive(generator, 
     monkeypatch.setattr(generator, "NFS_MOUNT_PATH", str(tmp_path))
     monkeypatch.setattr(generator, "COURSE_NAMESPACE_PREFIX", "jcode-")
     monkeypatch.setattr(generator, "get_workspace_archive_root", lambda: tmp_path / "archive")
-    monkeypatch.setattr(os, "chown", lambda *_: None)
 
     moved = generator.move_assignment_between_workspace_and_final_archive(
         "jcode-os-1",

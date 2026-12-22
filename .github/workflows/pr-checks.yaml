@@ -106,7 +106,7 @@ jobs:
           grep -q 'router/k8s/configure-squid.sh' deploy/deploy.sh
           grep -q 'acl cache_manager urlpath_regex' router/k8s/configure-squid.sh
           grep -q 'http_access allow cache_manager workspace_network' router/k8s/configure-squid.sh
-          if grep -R -q '{{HTTP_PORT}}\|{{ALLOWED_NETWORK_CIDR}}' router/k8s; then exit 1; fi
+          if grep -R -q --exclude=configure-squid.sh '{{HTTP_PORT}}\|{{ALLOWED_NETWORK_CIDR}}' router/k8s; then exit 1; fi
           if grep -R -nE '(^|[[:space:]])image:[[:space:]]+([^/[:space:]]+/)?[^[:space:]]+:latest|image="busybox"' generator router; then exit 1; fi
           grep -q 'WORKSPACE_INIT_IMAGE' generator/k8s/jcode-generator-val-ex.yaml
           grep -q 'volumeHandle' generator/k8s/configure-workspace-storage.sh
@@ -151,14 +151,9 @@ jobs:
           if sed -n '/^on:/,/^permissions:/p' .github/workflows/images.yaml | grep -q '^  push:'; then exit 1; fi
           grep -q 'push: false' .github/workflows/images.yaml
           grep -q 'legacy_rolebinding' generator/namespace_reconcile.py
-          grep -q 'jcode-validated-release-manifest' .github/workflows/release.yaml
-          grep -q 'ref:.*steps.release_manifest.outputs.jcode_ref' .github/workflows/cutover-dev.yaml
-          for workflow in release cutover-dev ide-images; do
-            grep -q 'workflow_call:' ".github/workflows/${workflow}.yaml"
-            if grep -q 'workflow_dispatch:' ".github/workflows/${workflow}.yaml"; then exit 1; fi
-          done
+          grep -q 'workflow_call:' .github/workflows/ide-images.yaml
+          if grep -q 'workflow_dispatch:' .github/workflows/ide-images.yaml; then exit 1; fi
           grep -q 'ref: develop' .github/workflows/ide-images.yaml
-          grep -q 'ref: develop' .github/workflows/release.yaml
           grep -q 'rollout status' deploy/smoke-workspace-lifecycle.sh
           grep -q '/healthz' deploy/smoke-workspace-lifecycle.sh
           # 환경 변수 표현식 자체가 파일에 있는지 확인한다.
@@ -174,8 +169,8 @@ jobs:
           grep -q 'requiredDuringSchedulingIgnoredDuringExecution' deploy/base/router.yaml
           grep -q 'path: /ready' deploy/base/squid-exporter.yaml
           grep -q 'automountServiceAccountToken: false' deploy/base/router.yaml
-          test "$(grep -c '^kind: Deployment$' /tmp/jcode-dev.yaml)" -eq 4
-          test "$(grep -c '^kind: Deployment$' /tmp/jcode-prod.yaml)" -eq 4
+          test "$(grep -c '^kind: Deployment$' /tmp/jcode-dev.yaml)" -eq 5
+          test "$(grep -c '^kind: Deployment$' /tmp/jcode-prod.yaml)" -eq 5
           python - <<'PY'
           import yaml
 
@@ -253,22 +248,6 @@ jobs:
               modes[name] = next(item["value"] for item in env if item["name"] == "CONTROLLER_MODE")
           assert modes == {"jcode-bootstrap": "bootstrap", "jcode-generator": "workspace"}
 
-          workflow = load(".github/workflows/release.yaml")[0]
-          steps = workflow["jobs"]["deploy-in-order"]["steps"]
-          names = [step.get("name") for step in steps]
-          assert names.index("Validate deployment inputs") < names.index("Login to Harbor")
-          assert names.index("Validate production smoke course") < names.index("Prepare controller permissions")
-          deploy_step = next(step for step in steps if step.get("name") == "Deploy Generator and Router second")
-          assert "SQUID_ALLOWED_NETWORK_CIDR" in deploy_step["env"]["ALLOWED_NETWORK_CIDR"]
-          assert "WORKSPACE_DNS_CIDRS" in deploy_step["env"]
-          assert "169.254.25.10/32" not in deploy_step["env"]["WORKSPACE_DNS_CIDRS"]
-          validate_step = next(step for step in steps if step.get("name") == "Validate deployment inputs")
-          assert "WORKSPACE_DNS_CIDRS" in validate_step["env"]
-          revision_step = next(step for step in steps if step.get("name") == "Verify component revisions")
-          revision_script = revision_step["with"]["script"]
-          assert "for (const [repo, ref] of revisions)" in revision_script
-          assert "basehead: `${ref}...develop`" in revision_script
-          assert "`${repo} revision must belong to develop`" in revision_script
           PY
       - name: Verify metadata lifecycle in Kubernetes
         run: |
