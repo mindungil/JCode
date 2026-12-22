@@ -77,11 +77,13 @@ def test_workspace_persists_only_extensions_and_has_readiness_probe(generator, m
     assert any(mount.mount_path == "/home/coder/extensions" for mount in runtime.volume_mounts)
     extension_mount = next(mount for mount in runtime.volume_mounts if mount.mount_path == "/home/coder/extensions")
     assert extension_mount.sub_path == "extensions-v2/20260001"
-    assert extension_mount.read_only is True
+    # Students install their own extensions from Open VSX into their personal extension directory.
+    assert extension_mount.read_only is False
     policy_mount = next(mount for mount in runtime.volume_mounts if mount.mount_path == "/etc/vscode/policy.json")
     assert policy_mount.sub_path == "policy.json"
     assert policy_mount.read_only is True
-    assert next(item.value for item in runtime.env if item.name == "EXTENSIONS_GALLERY") == "{}"
+    gallery = json.loads(next(item.value for item in runtime.env if item.name == "EXTENSIONS_GALLERY"))
+    assert gallery["serviceUrl"] == "https://open-vsx.org/vscode/gallery"
     assert all(mount.mount_path != "/home/coder/.local" for mount in init_mounts + runtime.volume_mounts)
     assert "/home/coder/.local" not in " ".join(pod_spec.init_containers[0].command)
     assert "/home/coder/extensions" not in " ".join(pod_spec.init_containers[0].command)
@@ -156,6 +158,10 @@ def test_inspector_mounts_only_one_assignment_read_only(generator, monkeypatch):
     assert project_mount.sub_path == "workspace/alg-1-20260001/assignment-7"
     assert project_mount.read_only is True
     assert pod.metadata.labels["jcode/session-kind"] == "inspector"
+    extension_mount = next(mount for mount in runtime.volume_mounts if mount.mount_path == "/home/coder/extensions")
+    assert extension_mount.name == "isolated-extensions"
+    assert extension_mount.read_only is True
+    assert next(item.value for item in runtime.env if item.name == "EXTENSIONS_GALLERY") == "{}"
     assert all(
         not mount.mount_path.startswith("/home/coder/project/assignments/")
         for mount in runtime.volume_mounts
@@ -198,7 +204,8 @@ def test_existing_workspace_deployment_is_reconciled(generator, monkeypatch):
     assert result == "Deployment 'jcode-alg-1-20260001' 갱신 완료"
     assert apps.replaced.metadata.resource_version == "7"
     runtime = apps.replaced.spec.template.spec.containers[0]
-    assert next(item.value for item in runtime.env if item.name == "EXTENSIONS_GALLERY") == "{}"
+    gallery = json.loads(next(item.value for item in runtime.env if item.name == "EXTENSIONS_GALLERY"))
+    assert gallery["serviceUrl"] == "https://open-vsx.org/vscode/gallery"
     assert next(
         mount.read_only for mount in runtime.volume_mounts
         if mount.mount_path == "/etc/vscode/policy.json"
@@ -255,8 +262,12 @@ def runtime_namespace_core(endpoints=None, service=None):
 
 def test_jcode_status_requires_deployment_and_service_endpoint(generator, monkeypatch):
     deployment = SimpleNamespace(
-        metadata=SimpleNamespace(generation=3),
-        spec=SimpleNamespace(replicas=1, selector=SimpleNamespace(match_labels={"app": "workspace"})),
+        metadata=SimpleNamespace(generation=3, annotations={}),
+        spec=SimpleNamespace(
+            replicas=1,
+            selector=SimpleNamespace(match_labels={"app": "workspace"}),
+            template=SimpleNamespace(metadata=SimpleNamespace(annotations={})),
+        ),
         status=SimpleNamespace(
             conditions=[],
             observed_generation=3,
@@ -276,7 +287,7 @@ def test_jcode_status_requires_deployment_and_service_endpoint(generator, monkey
         "jcode-alg-1",
         "jcode-alg-1-20260001",
         "jcode-alg-1-20260001-svc",
-        {},
+        token_payload={},
     ))
 
     assert result["state"] == "READY"
@@ -284,8 +295,8 @@ def test_jcode_status_requires_deployment_and_service_endpoint(generator, monkey
 
 def test_jcode_status_reports_progress_deadline_failure(generator, monkeypatch):
     deployment = SimpleNamespace(
-        metadata=SimpleNamespace(generation=3),
-        spec=SimpleNamespace(replicas=1),
+        metadata=SimpleNamespace(generation=3, annotations={}),
+        spec=SimpleNamespace(replicas=1, template=SimpleNamespace(metadata=SimpleNamespace(annotations={}))),
         status=SimpleNamespace(
             conditions=[SimpleNamespace(
                 type="Progressing",
@@ -304,7 +315,7 @@ def test_jcode_status_reports_progress_deadline_failure(generator, monkeypatch):
         "jcode-alg-1",
         "jcode-alg-1-20260001",
         "jcode-alg-1-20260001-svc",
-        {},
+        token_payload={},
     ))
 
     assert result == {"state": "FAILED", "reasonCode": "DEPLOYMENT_PROGRESS_DEADLINE"}
@@ -321,8 +332,12 @@ def test_jcode_status_reports_progress_deadline_failure(generator, monkeypatch):
 )
 def test_jcode_status_distinguishes_missing_resources(generator, monkeypatch, missing_resource, expected):
     deployment = SimpleNamespace(
-        metadata=SimpleNamespace(generation=1),
-        spec=SimpleNamespace(replicas=1, selector=SimpleNamespace(match_labels={"app": "workspace"})),
+        metadata=SimpleNamespace(generation=1, annotations={}),
+        spec=SimpleNamespace(
+            replicas=1,
+            selector=SimpleNamespace(match_labels={"app": "workspace"}),
+            template=SimpleNamespace(metadata=SimpleNamespace(annotations={})),
+        ),
         status=SimpleNamespace(
             conditions=[], observed_generation=1, replicas=1, updated_replicas=1,
             available_replicas=1, ready_replicas=1,
@@ -349,7 +364,7 @@ def test_jcode_status_distinguishes_missing_resources(generator, monkeypatch, mi
     monkeypatch.setattr(generator.client, "AppsV1Api", lambda: apps)
 
     result = asyncio.run(generator.get_jcode_status(
-        1, "jcode-alg-1", "workspace", "workspace-svc", {}
+        1, "jcode-alg-1", "workspace", "workspace-svc", token_payload={}
     ))
     assert result == expected
 
@@ -616,9 +631,8 @@ def test_managed_config_map_is_replaced_with_resource_version(generator):
 
     assert core_v1.replaced.metadata.resource_version == "17"
     assert "config.yaml" in core_v1.replaced.data
-    assert '"AllowedExtensions"' in core_v1.replaced.data["policy.json"]
-    assert '"*": false' in core_v1.replaced.data["policy.json"]
     policy = json.loads(core_v1.replaced.data["policy.json"])
+    assert policy["AllowedExtensions"] == {"*": True}
     assert policy["ChatAgentMode"] is False
     assert policy["ChatMCP"] == "none"
     assert policy["ChatAllowedMcpServers"] == []
