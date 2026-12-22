@@ -57,7 +57,7 @@ jobs:
           if grep -nEi 'refresh token extracted|Access token refreshed.*token|Token Verified Successfully.*, decoded|token refresh:.*,[[:space:]]*err[[:space:]]*\)' router/server.js; then exit 1; fi
       - name: Check workflows
         run: |
-          if sed -n '/^on:/,/^permissions:/p' .github/workflows/images.yaml | grep -q '^  push:'; then exit 1; fi
+          if grep -q '^  push:' <(sed -n '/^on:/,/^permissions:/p' .github/workflows/images.yaml); then exit 1; fi
           grep -q 'push: false' .github/workflows/images.yaml
           grep -q 'workflow_call:' .github/workflows/ide-images.yaml
           if grep -q 'workflow_dispatch:' .github/workflows/ide-images.yaml; then exit 1; fi
