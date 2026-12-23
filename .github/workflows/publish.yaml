@@ -1,6 +1,6 @@
 # Builds the images of this repository when main changes and proposes the new digests to
-# mindungil/jcode-infra (gitops/jcode/kustomization.yaml) as a pull request. Nothing is deployed here:
-# merging that PR and syncing the jcode app in Argo CD deploys it.
+# mindungil/jcode-infra (gitops/jcode/kustomization.yaml, the IDE images gitops/jcode/generator.yaml) as a pull
+# request. Nothing is deployed here: merging that PR and syncing the jcode app in Argo CD deploys it.
 name: Publish images
 
 on:
@@ -10,10 +10,13 @@ on:
       - 'generator/**'
       - 'router/**'
       - 'image/squid-exporter/**'
+      - 'image/code-server/**'
+      - 'image/code-server-vnc/**'
+      - 'image/extension-policy/**'
   workflow_dispatch:
     inputs:
       component:
-        description: "Image to build (jcode-generator, jcode-router, squid-exporter) or all"
+        description: "Image to build (jcode-generator, jcode-router, squid-exporter, code-server, code-server-vnc), ide for both IDE images, or all"
         required: true
         default: all
 
@@ -134,3 +137,126 @@ jobs:
           git push -q origin "$branch"
           echo "pushed $branch" >> "$GITHUB_STEP_SUMMARY"
 
+  ide:
+    # code-server and code-server-vnc: the official code-server image pinned in their Dockerfiles plus the JCode
+    # patches in image/extension-policy. They are started before they are pushed, and both go to jcode-infra in one
+    # bump PR that changes gitops/jcode/generator.yaml (tools/set-ide-image.py there).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check which IDE images changed
+        id: changed
+        env:
+          BEFORE: ${{ github.event.before }}
+          WANTED: ${{ inputs.component }}
+        run: |
+          images=
+          for image in code-server code-server-vnc; do
+            if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+              case "$WANTED" in
+                all | ide | "$image") build=true ;;
+                *) build=false ;;
+              esac
+            elif ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+              build=true
+            elif git diff --quiet "$BEFORE" "$GITHUB_SHA" -- "image/$image" image/extension-policy; then
+              build=false
+            else
+              build=true
+            fi
+            echo "$image: build=$build"
+            if [ "$build" = true ]; then images="$images $image"; fi
+          done
+          echo "images=${images# }" >> "$GITHUB_OUTPUT"
+
+      - name: Build and start the images
+        if: steps.changed.outputs.images != ''
+        env:
+          IMAGES: ${{ steps.changed.outputs.images }}
+        run: |
+          for image in $IMAGES; do
+            docker build --provenance=false \
+              --build-context jcode-extension-policy=image/extension-policy \
+              --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+              --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+              --tag "$REGISTRY/$PROJECT/$image:$GITHUB_SHA" "image/$image"
+            image/smoke-test.sh "$image" "$REGISTRY/$PROJECT/$image:$GITHUB_SHA"
+          done
+
+      - name: Log in to Harbor
+        if: steps.changed.outputs.images != ''
+        env:
+          HARBOR_USERNAME: ${{ secrets.HARBOR_USERNAME }}
+          HARBOR_PASSWORD: ${{ secrets.HARBOR_PASSWORD }}
+        run: |
+          for attempt in 1 2 3 4 5; do
+            if printf '%s' "$HARBOR_PASSWORD" | timeout 30 docker login "$REGISTRY" --username "$HARBOR_USERNAME" --password-stdin; then
+              exit 0
+            fi
+            sleep $((attempt * 10))
+          done
+          exit 1
+
+      - name: Push
+        if: steps.changed.outputs.images != ''
+        env:
+          IMAGES: ${{ steps.changed.outputs.images }}
+        run: |
+          set -euo pipefail
+          for image in $IMAGES; do
+            ref="$REGISTRY/$PROJECT/$image:$GITHUB_SHA"
+            for attempt in 1 2 3; do
+              if docker push --quiet "$ref"; then break; fi
+              if [ "$attempt" = 3 ]; then exit 1; fi
+              sleep $((attempt * 30))
+            done
+            # The digest Harbor serves for the tag, which is what the cluster pulls.
+            digest=$(docker buildx imagetools inspect "$ref" | awk '$1 == "Digest:" {print $2; exit}')
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            echo "$image $digest" >> "$RUNNER_TEMP/ide-digests"
+            echo "$REGISTRY/$PROJECT/$image@$digest" >> "$GITHUB_STEP_SUMMARY"
+          done
+
+      - name: Propose the digests to jcode-infra
+        if: steps.changed.outputs.images != ''
+        env:
+          DEPLOY_KEY: ${{ secrets.JCODE_INFRA_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          short=${GITHUB_SHA::7}
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/jcode_infra
+          chmod 600 ~/.ssh/jcode_infra
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' >> ~/.ssh/known_hosts
+          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/jcode_infra -o IdentitiesOnly=yes"
+          git clone --depth 1 git@github.com:mindungil/jcode-infra.git "$RUNNER_TEMP/infra"
+          cd "$RUNNER_TEMP/infra"
+          names=
+          lines=
+          while read -r image digest; do
+            python3 tools/set-ide-image.py gitops/jcode/generator.yaml "$REGISTRY/$PROJECT/$image" "$digest"
+            names="${names:+$names, }$image"
+            lines="$lines- 이미지: $REGISTRY/$PROJECT/$image@$digest"$'\n'
+          done < "$RUNNER_TEMP/ide-digests"
+          if git diff --quiet; then
+            echo "the IDE images are already at these digests"
+            exit 0
+          fi
+          branch="bump/ide-$short"
+          git checkout -b "$branch"
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -q -a -F - <<MSG
+          Deploy $names $short
+
+          $GITHUB_REPOSITORY 커밋 $short에서 빌드한 IDE 이미지입니다.
+
+          - 커밋: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$GITHUB_SHA
+          $lines
+          병합한 뒤 Argo CD에서 jcode 앱을 동기화하면 generator가 재시작되고, 그 뒤에 새로 뜨는 IDE부터 이 이미지를 씁니다.
+          MSG
+          git push -q origin "$branch"
+          echo "pushed $branch" >> "$GITHUB_STEP_SUMMARY"
