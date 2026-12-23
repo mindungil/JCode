@@ -1,5 +1,6 @@
-# Builds the JCode IDE images (code-server, code-server-vnc) for pull requests that change them and starts them
-# with image/smoke-test.sh. Nothing is pushed here: publish.yaml builds, checks and pushes them when main changes.
+# Builds the JCode IDE images (code-server, code-server-vnc) for pull requests that change them, starts them
+# with image/smoke-test.sh and runs the workspace notice tests. Nothing is pushed here: publish.yaml builds,
+# checks and pushes them when main changes.
 name: JCode IDE images
 
 on:
@@ -37,3 +38,25 @@ jobs:
         env:
           IMAGE: ${{ matrix.image }}
         run: image/smoke-test.sh "$IMAGE" "jcode-$IMAGE:pr"
+
+  # Behaviour tests of the deadline and restart notices that the images serve (workspace-notice.js).
+  notice:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Install jsdom
+        run: |
+          for attempt in 1 2 3; do
+            if npm install --prefix "$RUNNER_TEMP/notice-test" --no-save --no-audit --no-fund jsdom@24.1.3; then
+              exit 0
+            fi
+            sleep $((attempt * 10))
+          done
+          exit 1
+      - name: Test the workspace notice
+        working-directory: image/extension-policy
+        run: NODE_PATH="$RUNNER_TEMP/notice-test/node_modules" node --test workspace-notice.test.cjs
