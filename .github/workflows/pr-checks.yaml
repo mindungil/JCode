@@ -63,3 +63,4 @@ jobs:
           if grep -qE '^  (push|workflow_dispatch|workflow_call):' <(sed -n '/^on:/,/^permissions:/p' .github/workflows/ide-images.yaml); then exit 1; fi
           if grep -qE 'docker (login|push)|secrets\.' .github/workflows/ide-images.yaml; then exit 1; fi
           grep -q 'image/smoke-test.sh' .github/workflows/publish.yaml
+          grep -q 'workspace-notice.test.cjs' .github/workflows/ide-images.yaml
