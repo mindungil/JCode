@@ -28,13 +28,14 @@ the build, requiring enforcement-point review before upgrading. Check both CLI
 and browser installation, VSIX, dependencies, existing installed extensions,
 normal Python/C++ language tooling and the VNC variant before deployment.
 
-CI: `.github/workflows/ide-images.yaml` builds both images on pull requests that
-change them and starts them with `image/smoke-test.sh` (served workbench with both
-patches, gcc/gdb/python3, VNC ports). When `main` changes, the `ide` job of
-`.github/workflows/publish.yaml` does the same, pushes the images to Harbor and
-opens one jcode-infra PR (`bump/ide-<commit>`) that sets `CODE_SERVER_IMAGE` and
-`CODE_SERVER_VNC_IMAGE`. Merging it and syncing the jcode app restarts the
-generator; IDEs created after that use the new images.
+CI: `.github/workflows/ide-images.yaml` runs on pull requests that change the
+images. It builds both images, starts them with `image/smoke-test.sh` (served
+workbench with both patches, gcc/gdb/python3, VNC ports) and runs
+`workspace-notice.test.cjs` with jsdom. When `main` changes, the `ide` job of
+`.github/workflows/publish.yaml` builds and starts the images the same way, pushes
+them to Harbor and opens one jcode-infra PR (`bump/ide-<commit>`) that sets
+`CODE_SERVER_IMAGE` and `CODE_SERVER_VNC_IMAGE`. Merging it and syncing the jcode
+app restarts the generator; IDEs created after that use the new images.
 
 Inspector and snapshot sessions use an isolated read-only extension directory
 with a pre-created empty `extensions.json` from a ConfigMap:
