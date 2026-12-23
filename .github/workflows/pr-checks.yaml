@@ -59,6 +59,7 @@ jobs:
         run: |
           if grep -q '^  push:' <(sed -n '/^on:/,/^permissions:/p' .github/workflows/images.yaml); then exit 1; fi
           grep -q 'push: false' .github/workflows/images.yaml
-          grep -q 'workflow_call:' .github/workflows/ide-images.yaml
-          if grep -q 'workflow_dispatch:' .github/workflows/ide-images.yaml; then exit 1; fi
-          grep -q 'ref: develop' .github/workflows/ide-images.yaml
+          # The IDE images are only built on pull requests; publish.yaml starts them before it pushes them.
+          if grep -qE '^  (push|workflow_dispatch|workflow_call):' <(sed -n '/^on:/,/^permissions:/p' .github/workflows/ide-images.yaml); then exit 1; fi
+          if grep -qE 'docker (login|push)|secrets\.' .github/workflows/ide-images.yaml; then exit 1; fi
+          grep -q 'image/smoke-test.sh' .github/workflows/publish.yaml
